@@ -33,6 +33,7 @@ static bool discarding = false;
 
 static bool dirty = true;
 static uint32_t lastDraw = 0;
+static bool screenOff = false;  // inside the configured night hours
 
 static void render(uint32_t nowMs);
 
@@ -47,6 +48,9 @@ static void loadConfig() {
   cfg.brightness = prefs.getUChar("bri", 80);
   if (cfg.brightness > 100) cfg.brightness = 100;
   cfg.blActiveHigh = prefs.getBool("blhi", false);
+  cfg.nightStart = prefs.getUShort("nst", 0);
+  cfg.nightEnd = prefs.getUShort("nen", 0);
+  if (cfg.nightStart >= 1440 || cfg.nightEnd >= 1440) cfg.nightStart = cfg.nightEnd = 0;
   prefs.end();
 }
 
@@ -57,6 +61,8 @@ static void saveConfig() {
   prefs.putBool("swap", cfg.swapRB);
   prefs.putUChar("bri", cfg.brightness);
   prefs.putBool("blhi", cfg.blActiveHigh);
+  prefs.putUShort("nst", cfg.nightStart);
+  prefs.putUShort("nen", cfg.nightEnd);
   prefs.end();
 }
 
@@ -73,7 +79,7 @@ static void applyDisplayConfig() {
   tft.setRotation(cfg.rotation);
   tft.invertDisplay(cfg.invert);
   uiSetSwapRB(cfg.swapRB);
-  backlightWrite(cfg.brightness);
+  backlightWrite(screenOff ? 0 : cfg.brightness);
   dirty = true;
 }
 
@@ -82,16 +88,18 @@ static void applyDisplayConfig() {
 // ---------------------------------------------------------------------------
 static void printConfigJson() {
   Serial.printf("{\"invert\":%s,\"rotation\":%u,\"swap_rb\":%s,\"brightness\":%u,"
-                "\"bl_active_high\":%s}",
+                "\"bl_active_high\":%s,\"night_start\":%u,\"night_end\":%u}",
                 cfg.invert ? "true" : "false", (unsigned)cfg.rotation,
                 cfg.swapRB ? "true" : "false", (unsigned)cfg.brightness,
-                cfg.blActiveHigh ? "true" : "false");
+                cfg.blActiveHigh ? "true" : "false", (unsigned)cfg.nightStart,
+                (unsigned)cfg.nightEnd);
 }
 
 static void replyHello() {
   Serial.printf("{\"type\":\"hello\",\"fw\":\"%s\",\"board\":\"%s\",\"w\":240,\"h\":240,"
-                "\"heap\":%u,\"sprite\":%s,\"config\":",
-                FW_VERSION, BOARD_ID, (unsigned)ESP.getFreeHeap(), sprOk ? "true" : "false");
+                "\"heap\":%u,\"sprite\":%s,\"screen_off\":%s,\"config\":",
+                FW_VERSION, BOARD_ID, (unsigned)ESP.getFreeHeap(), sprOk ? "true" : "false",
+                screenOff ? "true" : "false");
   printConfigJson();
   Serial.print("}\n");
 }
@@ -236,6 +244,15 @@ void loop() {
     dirty = true;
   }
 
-  if (dirty || nowMs - lastDraw >= 1000) render(nowMs);
+  // Night hours: backlight off and no redraws. The cube keeps counting time
+  // from the last Mac sync, so this works while the Mac is asleep too.
+  const bool night = inNightWindow(cfg, stateNowEpoch(st, nowMs), st.tzOffsetMin);
+  if (night != screenOff) {
+    screenOff = night;
+    if (!screenOff) render(nowMs);  // fresh frame before the light comes back
+    backlightWrite(screenOff ? 0 : cfg.brightness);
+  }
+
+  if (!screenOff && (dirty || nowMs - lastDraw >= 1000)) render(nowMs);
   delay(10);
 }

@@ -103,6 +103,16 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
     changed |= (v != cfg.blActiveHigh);
     cfg.blActiveHigh = v;
   }
+  // Screen-off hours: minutes after local midnight; both must be sent together.
+  if (doc["night_start"].is<int>() && doc["night_end"].is<int>()) {
+    int s = doc["night_start"];
+    int e = doc["night_end"];
+    if (s >= 0 && s < 1440 && e >= 0 && e < 1440) {
+      changed |= ((uint16_t)s != cfg.nightStart || (uint16_t)e != cfg.nightEnd);
+      cfg.nightStart = (uint16_t)s;
+      cfg.nightEnd = (uint16_t)e;
+    }
+  }
   return changed;
 }
 

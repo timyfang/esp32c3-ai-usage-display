@@ -19,6 +19,7 @@
 - **安全**：方塊不連 Wi-Fi，也不存任何帳號或金鑰。登入資料都留在你的 Mac 上，經過 USB 只傳百分比和時間。
 - **不用碰方塊**：方塊沒有按鍵，換頁、亮度、顏色、方向都從 Mac 設定。
 - **可以截圖**：`--screenshot` 把方塊畫面存成 PNG，方便除錯或分享。
+- **夜間關螢幕**：`--night 23:00-07:00` 設定每天關螢幕的時段。方塊自己計時，Mac 睡著了也會照時間關、照時間開。
 
 ## 運作方式
 
@@ -187,12 +188,23 @@ python3 mac/ai_usage_bridge.py --check                              # 檢查 Cod
 python3 mac/ai_usage_bridge.py --providers claude,codex,copilot --save   # 改顯示的服務
 python3 mac/ai_usage_bridge.py --rotate-seconds 15 --save           # 每頁停留秒數（0 = 不換頁）
 python3 mac/ai_usage_bridge.py --poll-seconds 300 --save            # 多久讀一次用量（最少 60 秒）
+python3 mac/ai_usage_bridge.py --night 23:00-07:00                  # 每天 23:00 關螢幕、07:00 開啟
+python3 mac/ai_usage_bridge.py --night off                          # 取消夜間關螢幕
 python3 mac/ai_usage_bridge.py --screenshot ~/Desktop/cube.png      # 把方塊畫面存成 PNG
 python3 mac/ai_usage_bridge.py --screenshot shot.png --all-pages    # 每個服務各存一張
 python3 mac/ai_usage_bridge.py --agent-stop                         # 暫停背景程式
 python3 mac/ai_usage_bridge.py --agent-start                        # 重新啟動背景程式
 tail -n 30 ~/Library/Logs/sd2-ai-usage.log                          # 看背景程式紀錄
 ```
+
+### 夜間關螢幕
+
+`--night 關閉時間-開啟時間` 設定每天關螢幕的時段，用 Mac 的當地時間，可以跨過午夜（例如 `23:00-07:00`），也可以是白天的時段（例如 `13:00-14:00`）。設定會存進方塊和 `mac/config.json`，`--check` 會顯示目前的時段。
+
+- 時段內只關背光，不會關機：資料照常接收，時間一到就亮起來並顯示最新的畫面。
+- 方塊用 Mac 上次送來的時間自己計時，所以 Mac 睡著或關機時也會照時間關、照時間開。
+- 方塊剛通電、還沒收到 Mac 的時間之前，不知道現在幾點，會先保持亮著，連上 Mac 後才開始照時段開關。
+- 需要韌體 1.2.0 以上。
 
 ## 疑難排解
 

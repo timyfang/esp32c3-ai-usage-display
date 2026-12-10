@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FW_VERSION "1.1.0"
+#define FW_VERSION "1.2.0"
 #define BOARD_ID   "sd2-c3"
 
 static const uint8_t MAX_PROVIDERS = 6;
@@ -35,6 +35,10 @@ struct DisplayConfig {
   bool swapRB = false;      // swap red/blue if colours look wrong
   uint8_t brightness = 80;  // 0..100 %
   bool blActiveHigh = false;  // this board: backlight on when GPIO is LOW
+  // Screen-off hours, local time, minutes after midnight (0..1439).
+  // Equal values = feature off. Start > end means the window crosses midnight.
+  uint16_t nightStart = 0;
+  uint16_t nightEnd = 0;
 };
 
 struct AppState {
@@ -56,4 +60,14 @@ struct AppState {
 inline uint32_t stateNowEpoch(const AppState& st, uint32_t nowMs) {
   if (st.syncEpoch == 0) return 0;
   return st.syncEpoch + (uint32_t)((nowMs - st.syncMillis) / 1000UL);
+}
+
+// True while `utcEpoch` falls inside the screen-off window. Before the first
+// time sync (utcEpoch == 0) the cube cannot tell the time, so the screen stays on.
+inline bool inNightWindow(const DisplayConfig& cfg, uint32_t utcEpoch, int32_t tzOffsetMin) {
+  if (utcEpoch == 0 || cfg.nightStart == cfg.nightEnd) return false;
+  int64_t local = (int64_t)utcEpoch + (int64_t)tzOffsetMin * 60;
+  int32_t mins = (int32_t)(((local / 60) % 1440 + 1440) % 1440);
+  if (cfg.nightStart < cfg.nightEnd) return mins >= cfg.nightStart && mins < cfg.nightEnd;
+  return mins >= cfg.nightStart || mins < cfg.nightEnd;
 }

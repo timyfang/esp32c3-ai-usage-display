@@ -125,6 +125,7 @@ cd ~/sd2-ai-usage/mac && python3 ai_usage_bridge.py --demo --once
 | 畫面上下顛倒或側躺 | `python3 ai_usage_bridge.py --rotation 2`（或 1、3） |
 | 太亮或太暗 | `python3 ai_usage_bridge.py --brightness 40` |
 | 燒錄後整個畫面全黑 | `python3 ai_usage_bridge.py --bl-active-high on` |
+| 想要晚上關螢幕 | `python3 ai_usage_bridge.py --night 23:00-07:00`（`off` 取消，韌體 1.2.0 起） |
 
 每次調整後重送一次 `--demo --once`，再問使用者一次。
 
@@ -141,7 +142,7 @@ cd ~/sd2-ai-usage/mac && bash install.sh claude codex
 
 1. `tail -n 30 ~/Library/Logs/sd2-ai-usage.log` 確認沒有錯誤。
 2. 請使用者確認：標題顯示服務名稱與時間、每個額度有百分比和「…後重置」、底部是綠點加「剛剛更新／n 分鐘前更新」，而不是紅字「Mac 未連線」。
-3. 最後用幾行總結：裝了什麼、顯示哪些服務、備份檔位置、之後怎麼改設定（`--providers … --save`、`--rotate-seconds`）、怎麼還原。
+3. 最後用幾行總結：裝了什麼、顯示哪些服務、備份檔位置、之後怎麼改設定（`--providers … --save`、`--rotate-seconds`、`--night`）、怎麼還原。
 
 ## 疑難排解速查
 

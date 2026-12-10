@@ -37,7 +37,7 @@ import time
 import tty
 import zlib
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BOARD_ID = "sd2-c3"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,7 +50,7 @@ DEFAULT_CONFIG = {
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
     "rotate_seconds": 10,    # page change between providers on the cube, 0 = off
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
-    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high
+    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end
 }
 
 # --- display strings (zh-TW) begin -----------------------------------------
@@ -512,6 +512,9 @@ def cmd_check(cfg):
         print("[OK] 方塊已連線：%s  韌體 %s  可用記憶體 %s bytes" %
               (cube.path, info.get("fw"), info.get("heap")))
         print("     顯示設定：%s" % json.dumps(info.get("config", {})))
+        if "night_start" in info.get("config", {}):
+            print("     夜間關螢幕：%s%s" % (night_text(info["config"]),
+                                       "（現在是關螢幕時段）" if info.get("screen_off") else ""))
         cube.close()
     else:
         ok = False
@@ -526,13 +529,19 @@ def cmd_display(cfg, changes):
     cfg["display"].update(changes)
     save_config(cfg)
     print("已存入設定：%s" % json.dumps(cfg["display"]))
+    if "night_start" in changes:
+        print("夜間關螢幕：%s" % night_text(cfg["display"]))
     cube, info = connect(cfg.get("port"), quiet=True)
     if cube:
         try:
             msg = dict({"type": "config"}, **changes)
             cube.send(msg)
             reply = cube.wait_for("config", 3.0)
-            print("方塊已套用：%s" % json.dumps(reply.get("config") if reply else "（沒有回覆）"))
+            got = (reply or {}).get("config")
+            print("方塊已套用：%s" % json.dumps(got if got else "（沒有回覆）"))
+            if "night_start" in changes and got and "night_start" not in got:
+                print("注意：方塊的韌體 %s 還不支援夜間關螢幕，請先燒錄 1.2.0 以上的版本"
+                      "（bash firmware/flash.sh）。設定已存好，燒完會自動套用。" % info.get("fw"))
         finally:
             cube.close()
         return 0
@@ -813,6 +822,33 @@ def cmd_agent(action):
     return 0
 
 
+def night_range(v):
+    """'23:00-07:00' -> (1380, 420); 'off' -> (0, 0). Minutes after local midnight."""
+    v = v.strip().lower()
+    if v in ("off", "0", "false", "no"):
+        return (0, 0)
+    # Accepts 23:00-07:00, 23-7 and 2300-0700; 24:00 means midnight.
+    m = re.match(r"^(\d{1,2}):?(\d{2})?\s*-\s*(\d{1,2}):?(\d{2})?$", v)
+    if not m:
+        raise argparse.ArgumentTypeError("請用 HH:MM-HH:MM，例如 23:00-07:00，或 off")
+    h1, m1, h2, m2 = int(m.group(1)), int(m.group(2) or 0), int(m.group(3)), int(m.group(4) or 0)
+    h1 = 0 if (h1, m1) == (24, 0) else h1
+    h2 = 0 if (h2, m2) == (24, 0) else h2
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        raise argparse.ArgumentTypeError("時間超出範圍（00:00–23:59）")
+    start, end = h1 * 60 + m1, h2 * 60 + m2
+    if start == end:
+        raise argparse.ArgumentTypeError("關閉和開啟的時間不能相同")
+    return (start, end)
+
+
+def night_text(conf):
+    s, e = int(conf.get("night_start") or 0), int(conf.get("night_end") or 0)
+    if s == e:
+        return "關閉"
+    return "每天 %02d:%02d 關螢幕，%02d:%02d 開啟" % (s // 60, s % 60, e // 60, e % 60)
+
+
 def on_off(v):
     v = v.strip().lower()
     if v in ("on", "1", "true", "yes"):
@@ -837,6 +873,8 @@ def main():
     ap.add_argument("--rotation", type=int, choices=[0, 1, 2, 3], help="畫面旋轉 0-3")
     ap.add_argument("--brightness", type=int, metavar="0-100", help="背光亮度 %%")
     ap.add_argument("--bl-active-high", type=on_off, metavar="on|off", help="背光極性（畫面全黑時才需要）")
+    ap.add_argument("--night", type=night_range, metavar="HH:MM-HH:MM|off",
+                    help="每天關螢幕的時段（當地時間），例如 23:00-07:00；off = 不關")
     ap.add_argument("--screenshot", metavar="FILE.png", help="把方塊目前的畫面存成 PNG")
     ap.add_argument("--all-pages", action="store_true",
                     help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
@@ -884,6 +922,8 @@ def main():
         changes["brightness"] = max(0, min(100, args.brightness))
     if args.bl_active_high is not None:
         changes["bl_active_high"] = args.bl_active_high
+    if args.night is not None:
+        changes["night_start"], changes["night_end"] = args.night
     if changes:
         return cmd_display(cfg, changes)
 
