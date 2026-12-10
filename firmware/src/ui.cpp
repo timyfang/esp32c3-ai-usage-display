@@ -1,0 +1,467 @@
+#include "ui.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+
+#include "fonts/fonts.h"
+
+// Layouts (240 x 240):
+//   header   y   0..40   accent pill, service name, local clock
+//   content  y  44..212  1 row  -> ring gauge
+//                        2 rows -> two cards
+//                        3 rows -> three compact rows
+//   footer   y 214..240  status dot + "n 分鐘前更新", page indicator
+//
+// Every user-visible string lives in this file (and in the display-string
+// block of mac/ai_usage_bridge.py). tools/make_fonts.py scans both to decide
+// which CJK glyphs go into the generated fonts: rerun it after adding text.
+
+// ---------------------------------------------------------------------------
+// Colours
+// ---------------------------------------------------------------------------
+static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static bool g_swapRB = false;
+
+void uiSetSwapRB(bool swap) { g_swapRB = swap; }
+
+static uint16_t C(uint16_t c) {
+  if (!g_swapRB) return c;
+  return (uint16_t)(((c & 0x001F) << 11) | (c & 0x07E0) | ((c & 0xF800) >> 11));
+}
+
+static const uint16_t COL_BG     = rgb(6, 7, 10);
+static const uint16_t COL_CARD   = rgb(24, 27, 34);
+static const uint16_t COL_TRACK  = rgb(44, 48, 57);
+static const uint16_t COL_TEXT   = rgb(242, 244, 247);
+static const uint16_t COL_MUTED  = rgb(160, 167, 178);
+static const uint16_t COL_DIM    = rgb(104, 111, 123);
+static const uint16_t COL_GREEN  = rgb(48, 209, 88);
+static const uint16_t COL_YELLOW = rgb(255, 214, 10);
+static const uint16_t COL_ORANGE = rgb(255, 159, 10);
+static const uint16_t COL_RED    = rgb(255, 69, 58);
+
+static const int W = 240;
+static const int PAD = 12;
+static const int CONTENT_W = W - 2 * PAD;
+
+// ---------------------------------------------------------------------------
+// Fonts (anti-aliased Noto Sans TC subsets, see fonts/fonts.h)
+// ---------------------------------------------------------------------------
+enum Font : uint8_t { F_TITLE, F_LABEL, F_SMALL, F_NUM, F_NUM_XL, F_COUNT };
+
+static const uint8_t* const FONT_DATA[F_COUNT] = {
+  FONT_TITLE_22, FONT_LABEL_16, FONT_SMALL_14, FONT_NUM_28, FONT_NUM_48,
+};
+
+static TFT_eSPI* s_fontOwner = nullptr;
+static int8_t s_font = -1;
+
+// TFT_eSPI holds one smooth font at a time; reload only when it changes.
+static void useFont(TFT_eSPI& g, Font f) {
+  if (s_fontOwner == &g && s_font == (int8_t)f) return;
+  if (s_fontOwner && s_font >= 0) s_fontOwner->unloadFont();
+  g.loadFont(FONT_DATA[f]);
+  s_fontOwner = &g;
+  s_font = (int8_t)f;
+}
+
+static size_t utf8Len(uint8_t lead) {
+  if (lead >= 0xF0) return 4;
+  if (lead >= 0xE0) return 3;
+  if (lead >= 0xC0) return 2;
+  return 1;
+}
+
+// TFT_eSPI guesses the width of ' ' from the font height, which is far too
+// wide for these fonts. The generated fonts carry U+2009 with the real space
+// advance, so every space is swapped for it before measuring or drawing.
+static const char* prep(const char* s) {
+  static char buf[200];
+  size_t j = 0;
+  while (*s) {
+    if (*s == ' ') {
+      if (j + 3 >= sizeof(buf)) break;
+      buf[j++] = (char)0xE2;
+      buf[j++] = (char)0x80;
+      buf[j++] = (char)0x89;
+      s++;
+      continue;
+    }
+    size_t n = utf8Len((uint8_t)*s);
+    if (j + n >= sizeof(buf)) break;
+    for (size_t k = 0; k < n && *s; k++) buf[j++] = *s++;
+  }
+  buf[j] = '\0';
+  return buf;
+}
+
+static int textW(TFT_eSPI& g, Font f, const char* s) {
+  useFont(g, f);
+  return g.textWidth(prep(s));
+}
+
+// `bg` is the colour under the text; glyph edges are blended into it.
+static void text(TFT_eSPI& g, Font f, uint8_t datum, uint16_t fg, uint16_t bg,
+                 const char* s, int x, int y) {
+  useFont(g, f);
+  g.setTextDatum(datum);
+  g.setTextColor(C(fg), C(bg));
+  g.drawString(prep(s), x, y);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+static bool startsWithNoCase(const char* s, const char* prefix) {
+  while (*prefix) {
+    if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+    s++;
+    prefix++;
+  }
+  return true;
+}
+
+static uint16_t accentFor(const char* name) {
+  if (startsWithNoCase(name, "claude"))      return rgb(217, 119, 87);
+  if (startsWithNoCase(name, "chatgpt") ||
+      startsWithNoCase(name, "codex"))       return rgb(16, 163, 127);
+  if (startsWithNoCase(name, "gemini"))      return rgb(66, 133, 244);
+  if (startsWithNoCase(name, "copilot"))     return rgb(137, 87, 229);
+  if (startsWithNoCase(name, "antigravity")) return rgb(0, 188, 212);
+  if (startsWithNoCase(name, "cursor"))      return rgb(220, 220, 220);
+  return COL_TEXT;
+}
+
+static uint16_t levelColor(float pct) {
+  if (pct < 50.0f) return COL_GREEN;
+  if (pct < 75.0f) return COL_YELLOW;
+  if (pct < 90.0f) return COL_ORANGE;
+  return COL_RED;
+}
+
+static bool localParts(uint32_t epoch, int32_t tzMin, long& day, int& hh, int& mm) {
+  int64_t local = (int64_t)epoch + (int64_t)tzMin * 60;
+  if (local < 0) return false;
+  day = (long)(local / 86400);
+  hh = (int)((local % 86400) / 3600);
+  mm = (int)((local % 3600) / 60);
+  return true;
+}
+
+static void formatCountdown(char* out, size_t len, uint32_t resetEpoch, uint32_t now) {
+  out[0] = '\0';
+  if (resetEpoch == 0) return;
+  if (now == 0) { snprintf(out, len, "重置時間未知"); return; }
+  long secs = (long)((int64_t)resetEpoch - (int64_t)now);
+  if (secs <= 0) { snprintf(out, len, "即將重置"); return; }
+  long d = secs / 86400;
+  long h = (secs % 86400) / 3600;
+  long m = (secs % 3600) / 60;
+  if (d > 0)      snprintf(out, len, "%ld 天 %ld 小時後重置", d, h);
+  else if (h > 0) snprintf(out, len, "%ld 小時 %ld 分後重置", h, m);
+  else            snprintf(out, len, "%ld 分鐘後重置", m < 1 ? 1L : m);
+}
+
+static void formatResetClock(char* out, size_t len, uint32_t resetEpoch, uint32_t now,
+                             int32_t tz) {
+  out[0] = '\0';
+  if (resetEpoch == 0 || now == 0) return;
+  long rd, nd;
+  int hh, mm, h2, m2;
+  if (!localParts(resetEpoch, tz, rd, hh, mm) || !localParts(now, tz, nd, h2, m2)) return;
+  static const char* const WD[] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+  long diff = rd - nd;
+  if (diff == 0)      snprintf(out, len, "今天 %02d:%02d", hh, mm);
+  else if (diff == 1) snprintf(out, len, "明天 %02d:%02d", hh, mm);
+  else                snprintf(out, len, "%s %02d:%02d", WD[(rd + 4) % 7], hh, mm);  // day 0 = Thu
+}
+
+// How far through the quota window we are in time (0..1), for the pace marker.
+static bool paceFraction(const UsageRow& row, uint32_t now, float& out) {
+  if (row.windowMin == 0 || row.resetEpoch == 0 || now == 0 || row.resetEpoch <= now) return false;
+  float remaining = (float)(row.resetEpoch - now) / (60.0f * (float)row.windowMin);
+  out = 1.0f - remaining;
+  if (out < 0.0f) out = 0.0f;
+  if (out > 1.0f) out = 1.0f;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Building blocks
+// ---------------------------------------------------------------------------
+static void drawBar(TFT_eSPI& g, int x, int y, int w, int h, const UsageRow& row, uint32_t now,
+                    uint16_t bg) {
+  const int r = h / 2;
+  g.fillSmoothRoundRect(x, y, w, h, r, C(COL_TRACK), C(bg));
+  int fw = (int)((row.pct / 100.0f) * w + 0.5f);
+  if (fw > 0) {
+    if (fw < h) fw = h;  // keep the rounded end visible for tiny values
+    g.fillSmoothRoundRect(x, y, fw, h, r, C(levelColor(row.pct)));  // blends into the track
+  }
+  float e;
+  if (paceFraction(row, now, e)) {  // white tick: how much of the window has passed
+    int mx = x + (int)(e * (float)(w - 2) + 0.5f);
+    g.fillRect(mx, y - 3, 2, h + 6, C(COL_TEXT));
+  }
+}
+
+// Big number with a small, muted "%" after it, right edge at rightX.
+static void drawPercentRight(TFT_eSPI& g, Font numFont, Font pctFont, int rightX, int baseY,
+                             float pct, uint16_t bg) {
+  char num[8];
+  snprintf(num, sizeof(num), "%d", (int)(pct + 0.5f));
+  int pw = textW(g, pctFont, "%");
+  text(g, numFont, R_BASELINE, COL_TEXT, bg, num, rightX - pw - 2, baseY);
+  text(g, pctFont, L_BASELINE, COL_MUTED, bg, "%", rightX - pw, baseY);
+}
+
+// Countdown on the left, reset time on the right (dropped when it would collide).
+static void drawResetLine(TFT_eSPI& g, int x, int rightX, int baseY, const UsageRow& row,
+                          uint32_t now, int32_t tz, uint16_t bg) {
+  char cd[48];
+  char rc[24];
+  formatCountdown(cd, sizeof(cd), row.resetEpoch, now);
+  formatResetClock(rc, sizeof(rc), row.resetEpoch, now, tz);
+  if (cd[0]) text(g, F_SMALL, L_BASELINE, COL_MUTED, bg, cd, x, baseY);
+  if (rc[0] && textW(g, F_SMALL, cd) + 12 + textW(g, F_SMALL, rc) <= rightX - x) {
+    text(g, F_SMALL, R_BASELINE, COL_DIM, bg, rc, rightX, baseY);
+  }
+}
+
+static void drawRow(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint32_t now,
+                    int32_t tz, uint16_t bg, bool roomy) {
+  const int right = x + w;
+  if (roomy) {  // inside a card (two rows)
+    text(g, F_LABEL, L_BASELINE, COL_MUTED, bg, row.label, x, y0 + 25);
+    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 29, row.pct, bg);
+    drawBar(g, x, y0 + 38, w, 10, row, now, bg);
+    drawResetLine(g, x, right, y0 + 69, row, now, tz, bg);
+  } else {      // compact (three rows, 57 px apart)
+    text(g, F_LABEL, L_BASELINE, COL_MUTED, bg, row.label, x, y0 + 15);
+    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 19, row.pct, bg);
+    drawBar(g, x, y0 + 25, w, 8, row, now, bg);
+    drawResetLine(g, x, right, y0 + 48, row, now, tz, bg);
+  }
+}
+
+// One quota: ring gauge with the number in the middle.
+static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz) {
+  const int cx = W / 2;
+  const int cy = 114;
+  const int r = 62;
+  const int ir = 51;
+  const uint32_t a0 = 40;   // angles run clockwise from 6 o'clock
+  const uint32_t a1 = 320;  // leaves an 80 degree gap at the bottom
+
+  g.drawSmoothArc(cx, cy, r, ir, a0, a1, C(COL_TRACK), C(COL_BG), true);
+  if (row.pct >= 0.5f) {
+    uint32_t ae = a0 + (uint32_t)((float)(a1 - a0) * row.pct / 100.0f + 0.5f);
+    if (ae < a0 + 2) ae = a0 + 2;
+    g.drawSmoothArc(cx, cy, r, ir, a0, ae, C(levelColor(row.pct)), C(COL_BG), true);
+  }
+  float e;
+  if (paceFraction(row, now, e)) {
+    float ang = ((float)a0 + (float)(a1 - a0) * e) * (float)DEG_TO_RAD;
+    float rm = (float)(r + ir) / 2.0f;
+    int px = cx - (int)lroundf(rm * sinf(ang));
+    int py = cy + (int)lroundf(rm * cosf(ang));
+    g.fillSmoothCircle(px, py, 5, C(COL_BG));
+    g.fillSmoothCircle(px, py, 3, C(COL_TEXT));
+  }
+
+  char num[8];
+  snprintf(num, sizeof(num), "%d", (int)(row.pct + 0.5f));
+  int nw = textW(g, F_NUM_XL, num);
+  int pw = textW(g, F_TITLE, "%");
+  int x0 = cx - (nw + 2 + pw) / 2;
+  text(g, F_NUM_XL, L_BASELINE, COL_TEXT, COL_BG, num, x0, cy + 14);
+  text(g, F_TITLE, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 2, cy + 14);
+  text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_BG, row.label, cx, cy + 36);
+
+  char cd[48];
+  char rc[24];
+  char line[80];
+  formatCountdown(cd, sizeof(cd), row.resetEpoch, now);
+  formatResetClock(rc, sizeof(rc), row.resetEpoch, now, tz);
+  if (cd[0] && rc[0]) {
+    snprintf(line, sizeof(line), "%s·%s", cd, rc);
+    if (textW(g, F_SMALL, line) > CONTENT_W) snprintf(line, sizeof(line), "%s", cd);
+  } else {
+    snprintf(line, sizeof(line), "%s", cd[0] ? cd : rc);
+  }
+  text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_BG, line, cx, 202);
+}
+
+// Centred, word-wrapped text (breaks inside long words and CJK runs), "…" on overflow.
+static void drawWrapped(TFT_eSPI& g, const char* msg, int yFirst, int lineH, int maxLines,
+                        uint16_t col) {
+  useFont(g, F_SMALL);
+  char line[160];
+  const char* p = msg;
+  for (int ln = 0; ln < maxLines && *p; ln++) {
+    while (*p == ' ') p++;
+    size_t len = 0;
+    size_t lastSpace = 0;
+    const char* q = p;
+    while (*q) {
+      size_t n = utf8Len((uint8_t)*q);
+      if (len + n >= sizeof(line) - 4) break;
+      memcpy(line + len, q, n);
+      line[len + n] = '\0';
+      if (g.textWidth(prep(line)) > CONTENT_W) break;
+      len += n;
+      q += n;
+      if (*q == ' ') lastSpace = len;
+    }
+    bool more = (*q != '\0');
+    if (more && ln < maxLines - 1 && lastSpace > 0) {
+      len = lastSpace;
+    } else if (more && ln == maxLines - 1) {
+      // Last line: make room for an ellipsis.
+      line[len] = '\0';
+      while (len > 0) {
+        char trial[164];
+        snprintf(trial, sizeof(trial), "%s…", line);
+        if (g.textWidth(prep(trial)) <= CONTENT_W) break;
+        do { len--; } while (len > 0 && ((uint8_t)line[len] & 0xC0) == 0x80);
+        line[len] = '\0';
+      }
+      strcat(line, "…");
+      text(g, F_SMALL, C_BASELINE, col, COL_BG, line, W / 2, yFirst + ln * lineH);
+      return;
+    }
+    line[len] = '\0';
+    text(g, F_SMALL, C_BASELINE, col, COL_BG, line, W / 2, yFirst + ln * lineH);
+    p += len;
+  }
+}
+
+static void drawHeader(TFT_eSPI& g, const char* name, uint32_t now, int32_t tz) {
+  g.fillSmoothRoundRect(PAD, 11, 4, 20, 2, C(accentFor(name)), C(COL_BG));
+  text(g, F_TITLE, L_BASELINE, COL_TEXT, COL_BG, name, PAD + 12, 29);
+
+  char clock[8] = "--:--";
+  long d;
+  int hh, mm;
+  if (now > 0 && localParts(now, tz, d, hh, mm)) snprintf(clock, sizeof(clock), "%02d:%02d", hh, mm);
+  text(g, F_TITLE, R_BASELINE, COL_MUTED, COL_BG, clock, W - PAD, 29);
+}
+
+static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, uint32_t nowMs,
+                       uint32_t now) {
+  const int cy = 226;
+  bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
+  char msg[40] = "";
+  uint16_t col = COL_DIM;
+  uint16_t dot = COL_GREEN;
+  if (linkLost) {
+    snprintf(msg, sizeof(msg), "Mac 未連線");
+    col = COL_RED;
+    dot = COL_RED;
+  } else if (v.updatedEpoch > 0 && now > 0) {
+    long age = (long)((int64_t)now - (int64_t)v.updatedEpoch);
+    if (age < 0) age = 0;
+    if (age < 60)        snprintf(msg, sizeof(msg), "剛剛更新");
+    else if (age < 3600) snprintf(msg, sizeof(msg), "%ld 分鐘前更新", age / 60);
+    else                 snprintf(msg, sizeof(msg), "%ld 小時前更新", age / 3600);
+    if (age > 15 * 60) {
+      col = COL_ORANGE;
+      dot = COL_ORANGE;
+    }
+  } else {
+    dot = COL_DIM;
+  }
+  g.fillSmoothCircle(PAD + 3, cy, 3, C(dot), C(COL_BG));
+  text(g, F_SMALL, L_BASELINE, col, COL_BG, msg, PAD + 13, cy + 5);
+
+  // Page indicator: the current page is a pill in the service's colour.
+  if (st.providerCount > 1) {
+    const int dotW = 6;
+    const int actW = 16;
+    const int gap = 5;
+    int x = W - PAD - (actW + (st.providerCount - 1) * (dotW + gap));
+    for (uint8_t i = 0; i < st.providerCount; i++) {
+      bool active = (i == st.active);
+      int w = active ? actW : dotW;
+      uint16_t c = active ? accentFor(v.name) : COL_TRACK;
+      g.fillSmoothRoundRect(x, cy - 3, w, 6, 3, C(c), C(COL_BG));
+      x += w + gap;
+    }
+  }
+}
+
+static void drawWaiting(TFT_eSPI& g, uint32_t nowMs) {
+  text(g, F_TITLE, C_BASELINE, COL_TEXT, COL_BG, "AI 用量", W / 2, 50);
+
+  // "等待 Mac 連線" followed by three dots that fill up once per second.
+  const char* sub = "等待 Mac 連線";
+  int sw = textW(g, F_LABEL, sub);
+  int x0 = W / 2 - (sw + 20) / 2;
+  text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, sub, x0, 80);
+  int lit = (int)((nowMs / 1000) % 4);
+  for (int i = 0; i < 3; i++) {
+    g.fillSmoothCircle(x0 + sw + 6 + i * 6, 76, 2, C(i < lit ? COL_MUTED : COL_TRACK), C(COL_BG));
+  }
+
+  // Colour check swatches: if "R" is not red, swap R/B; if the background
+  // is white, toggle inversion (see README).
+  const uint16_t sw3[3] = {rgb(255, 0, 0), rgb(0, 255, 0), rgb(0, 0, 255)};
+  const char* lbl[3] = {"R", "G", "B"};
+  for (int i = 0; i < 3; i++) {
+    int x = 24 + i * 68;
+    g.fillSmoothRoundRect(x, 102, 56, 56, 12, C(sw3[i]), C(COL_BG));
+    text(g, F_TITLE, C_BASELINE, i == 1 ? COL_BG : COL_TEXT, sw3[i], lbl[i], x + 28, 138);
+  }
+  text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, "顏色檢查：紅 綠 藍", W / 2, 184);
+  text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, "韌體 v" FW_VERSION, W / 2, 228);
+}
+
+static void drawError(TFT_eSPI& g, const char* msg) {
+  g.fillSmoothCircle(W / 2, 78, 20, C(COL_RED), C(COL_BG));
+  text(g, F_TITLE, C_BASELINE, COL_TEXT, COL_RED, "!", W / 2, 86);
+  text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, "無法讀取用量", W / 2, 128);
+  drawWrapped(g, msg, 152, 18, 3, COL_MUTED);
+  text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, "請確認 CodexBar 的登入狀態", W / 2, 206);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs) {
+  g.setTextWrap(false, false);
+  g.fillRect(0, 0, W, W, C(COL_BG));
+
+  if (!st.hasData || st.providerCount == 0) {
+    drawWaiting(g, nowMs);
+    return;
+  }
+
+  const uint32_t now = stateNowEpoch(st, nowMs);
+  const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
+  drawHeader(g, v.name, now, st.tzOffsetMin);
+
+  if (v.error[0]) {
+    drawError(g, v.error);
+  } else if (v.rowCount == 0) {
+    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
+  } else if (v.rowCount == 1) {
+    drawRing(g, v.rows[0], now, st.tzOffsetMin);
+  } else if (v.rowCount == 2) {
+    for (uint8_t i = 0; i < 2; i++) {
+      const int y0 = 44 + i * 86;
+      g.fillSmoothRoundRect(PAD - 4, y0, CONTENT_W + 8, 80, 12, C(COL_CARD), C(COL_BG));
+      drawRow(g, PAD + 6, CONTENT_W - 12, y0, v.rows[i], now, st.tzOffsetMin, COL_CARD, true);
+    }
+  } else {
+    for (uint8_t i = 0; i < v.rowCount && i < 3; i++) {
+      drawRow(g, PAD, CONTENT_W, 44 + i * 57, v.rows[i], now, st.tzOffsetMin, COL_BG, false);
+    }
+  }
+
+  drawFooter(g, st, v, nowMs, now);
+}

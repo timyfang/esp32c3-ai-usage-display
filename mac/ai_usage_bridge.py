@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SD2 AI Usage bridge (macOS)
+
+Reads AI plan usage from the CodexBar CLI and sends it over USB to the
+SD2 ESP32-C3 desk cube running the "SD2 AI Usage" firmware.
+
+    CodexBar CLI  ->  this script  ->  USB (/dev/cu.usbmodem…)  ->  cube
+
+Only the Python 3 standard library is used (works with the python3 that
+comes with Apple's Command Line Tools, 3.9+).
+
+Common commands (run from the folder that holds this file):
+    python3 ai_usage_bridge.py --check          # diagnose CodexBar + cube
+    python3 ai_usage_bridge.py --demo           # show demo data on the cube
+    python3 ai_usage_bridge.py                  # run (what the LaunchAgent does)
+    python3 ai_usage_bridge.py --invert off     # change a display setting
+    python3 ai_usage_bridge.py --providers claude,codex --save
+    python3 ai_usage_bridge.py --screenshot shot.png   # save what the cube shows
+"""
+
+import argparse
+import datetime as dt
+import errno
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+import zlib
+
+VERSION = "1.1.0"
+BOARD_ID = "sd2-c3"
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+LAUNCH_LABEL = "com.sd2.ai-usage-bridge"
+PLIST_PATH = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCH_LABEL)
+
+DEFAULT_CONFIG = {
+    "providers": ["claude"],
+    "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
+    "rotate_seconds": 10,    # page change between providers on the cube, 0 = off
+    "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
+    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high
+}
+
+# --- display strings (zh-TW) begin -----------------------------------------
+# Everything in this block is shown on the cube. tools/make_fonts.py collects
+# the CJK characters used here and in firmware/src/ui.cpp into the firmware
+# fonts: after changing any text here, rerun it and reflash the firmware.
+
+# CodexBar provider id -> (name on the cube, row titles for primary/secondary/tertiary)
+PROVIDERS = {
+    "claude": ("Claude", ["5 小時額度", "每週額度", "模型每週額度"]),
+    "codex": ("ChatGPT", ["5 小時額度", "每週額度", "額外額度"]),
+    "gemini": ("Gemini", ["Pro 每日額度", "Flash 每日額度", "Flash Lite 每日"]),
+    "copilot": ("Copilot", ["進階請求", "Chat 對話", "額外額度"]),
+    "cursor": ("Cursor", ["方案額度", "Auto 模式", "API 用量"]),
+    "antigravity": ("Antigravity", ["Claude", "Gemini Pro", "Gemini Flash"]),
+}
+
+# Words in window titles reported by CodexBar (e.g. Antigravity's
+# "Gemini 5-hour") and their translation on the cube.
+WINDOW_WORDS = [
+    ("5-hour", "5 小時"), ("session", "5 小時"), ("weekly", "每週"),
+    ("daily", "每日"), ("monthly", "每月"),
+]
+
+MSG = {
+    "timeout": "CodexBar 回應逾時",
+    "cannot_run": "無法執行 CodexBar：%s",
+    "exit": "CodexBar 結束碼 %d：%s",
+    "no_output": "沒有輸出",
+    "unexpected": "CodexBar 輸出格式不符",
+    "error": "CodexBar 錯誤",
+    "no_limits": "沒有回報任何額度",
+    "not_found": "這台 Mac 找不到 CodexBar",
+}
+# --- display strings (zh-TW) end -------------------------------------------
+
+CODEXBAR_CANDIDATES = [
+    "/opt/homebrew/bin/codexbar",
+    "/usr/local/bin/codexbar",
+    "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI",
+    "~/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI",
+]
+
+KEEPALIVE_SECONDS = 30   # resend the last frame so the cube knows the Mac is alive
+SCAN_SECONDS = 5
+CODEXBAR_TIMEOUT = 60
+MAX_FRAME_BYTES = 4000   # firmware line buffer is 4096
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def log(msg):
+    print("%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+def ascii_only(s, limit):
+    s = "" if s is None else str(s)
+    s = s.encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit]
+
+
+def clean_text(s, max_bytes):
+    """Collapses whitespace and cuts to max_bytes of UTF-8 without splitting a character."""
+    s = "" if s is None else str(s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+
+
+def zh_title(title):
+    """Translates a CodexBar window title such as "Gemini 5-hour" -> "Gemini 5 小時"."""
+    t = "" if title is None else str(title)
+    for en, zh in WINDOW_WORDS:
+        t = re.sub(re.escape(en), zh, t, flags=re.IGNORECASE)
+    return t
+
+
+def parse_iso(value):
+    """ISO-8601 -> UTC epoch seconds (int), 0 if missing/invalid."""
+    if not value or not isinstance(value, str):
+        return 0
+    s = value.strip().replace("Z", "+00:00")
+    s = re.sub(r"\.(\d+)", "", s)  # drop fractional seconds (3.9 is picky)
+    try:
+        d = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return 0
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return int(d.timestamp())
+
+
+def local_tz_minutes():
+    off = dt.datetime.now().astimezone().utcoffset()
+    return int(off.total_seconds() // 60) if off else 0
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                user = json.load(f)
+            if isinstance(user, dict):
+                cfg.update(user)
+        except (OSError, ValueError) as e:
+            log("無法讀取設定檔 %s：%s（改用預設值）" % (CONFIG_PATH, e))
+    if not isinstance(cfg.get("display"), dict):
+        cfg["display"] = {}
+    return cfg
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def config_mtime():
+    try:
+        return os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# CodexBar
+# ---------------------------------------------------------------------------
+def find_codexbar():
+    for c in CODEXBAR_CANDIDATES:
+        p = os.path.expanduser(c)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which("codexbar")
+
+
+def default_window_minutes(pid, index):
+    if pid in ("claude", "codex", "antigravity"):
+        return 300 if index == 0 else 10080
+    if pid == "gemini":
+        return 1440
+    return 43200  # copilot / cursor: monthly
+
+
+def window_to_row(pid, label, w, index):
+    if not isinstance(w, dict) or "usedPercent" not in w:
+        return None
+    try:
+        pct = float(w.get("usedPercent") or 0.0)
+    except (TypeError, ValueError):
+        pct = 0.0
+    win = w.get("windowMinutes")
+    if not isinstance(win, int) or win <= 0:
+        win = default_window_minutes(pid, index)
+    return {
+        "label": clean_text(label, 47),
+        "pct": round(max(0.0, min(100.0, pct)), 1),
+        "reset": parse_iso(w.get("resetsAt")),
+        "win": win,
+    }
+
+
+def fetch_provider(codexbar, pid):
+    """Runs `codexbar usage --provider <pid> --json` and returns one cube provider entry."""
+    name, titles = PROVIDERS[pid]
+    entry = {"name": name, "updated": 0, "error": "", "rows": []}
+    try:
+        proc = subprocess.run(
+            [codexbar, "usage", "--provider", pid, "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=CODEXBAR_TIMEOUT, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        entry["error"] = MSG["timeout"]
+        return entry
+    except OSError as e:
+        entry["error"] = clean_text(MSG["cannot_run"] % ascii_only(e, 90), 127)
+        return entry
+
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    try:
+        data = json.loads(out) if out else None
+    except ValueError:
+        data = None
+    if data is None:
+        err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        entry["error"] = clean_text(MSG["exit"] % (
+            proc.returncode, ascii_only(err[0], 90) if err else MSG["no_output"]), 127)
+        return entry
+
+    items = data if isinstance(data, list) else [data]
+    item = next((i for i in items if isinstance(i, dict) and i.get("provider") == pid),
+                items[0] if items else {})
+    if not isinstance(item, dict):
+        entry["error"] = MSG["unexpected"]
+        return entry
+
+    if item.get("error"):
+        e = item["error"]
+        msg = e.get("message") if isinstance(e, dict) else str(e)
+        entry["error"] = ascii_only(msg, 120) or MSG["error"]
+        return entry
+
+    usage = item.get("usage") or {}
+    rows = []
+    extra = usage.get("extraRateWindows") or []
+    if pid == "antigravity" and extra:
+        for i, x in enumerate(extra):
+            if not isinstance(x, dict):
+                continue
+            r = window_to_row(pid, zh_title(x.get("title")) or titles[min(i, 2)],
+                              x.get("window"), i)
+            if r:
+                rows.append(r)
+    else:
+        for i, key in enumerate(("primary", "secondary", "tertiary")):
+            r = window_to_row(pid, titles[i], usage.get(key), i)
+            if r:
+                rows.append(r)
+    entry["rows"] = rows[:3]
+    entry["updated"] = parse_iso(usage.get("updatedAt")) or int(time.time())
+    if not rows:
+        entry["error"] = MSG["no_limits"]
+    return entry
+
+
+def fetch_all(codexbar, providers):
+    result = []
+    for pid in providers:
+        t0 = time.time()
+        e = fetch_provider(codexbar, pid)
+        if e["error"]:
+            log("  %-11s 錯誤：%s" % (pid, e["error"]))
+        else:
+            summary = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
+            log("  %-11s %s  (%.1fs)" % (pid, summary, time.time() - t0))
+        result.append(e)
+    return result
+
+
+def demo_providers():
+    """Three pages that cover every layout: 3 rows, 2 cards and the ring gauge."""
+    now = int(time.time())
+    c = PROVIDERS["claude"][1]
+    g = PROVIDERS["codex"][1]
+    p = PROVIDERS["copilot"][1]
+    return [
+        {"name": "Claude", "updated": now - 60, "error": "", "rows": [
+            {"label": c[0], "pct": 37.0, "reset": now + 2 * 3600 + 13 * 60, "win": 300},
+            {"label": c[1], "pct": 62.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080},
+            {"label": c[2], "pct": 91.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080},
+        ]},
+        {"name": "ChatGPT", "updated": now - 30, "error": "", "rows": [
+            {"label": g[0], "pct": 12.0, "reset": now + 4 * 3600 + 5 * 60, "win": 300},
+            {"label": g[1], "pct": 48.0, "reset": now + 5 * 86400, "win": 10080},
+        ]},
+        {"name": "Copilot", "updated": now - 120, "error": "", "rows": [
+            {"label": p[1], "pct": 23.0, "reset": now + 12 * 86400 + 6 * 3600, "win": 43200},
+        ]},
+    ]
+
+
+def build_frame(providers, rotate_seconds):
+    frame = {
+        "type": "usage",
+        "now": int(time.time()),
+        "tz": local_tz_minutes(),
+        "rotate": int(rotate_seconds),
+        "providers": providers[:6],
+    }
+    text = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
+    while len(text) > MAX_FRAME_BYTES and frame["providers"]:
+        frame["providers"] = frame["providers"][:-1]
+        text = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# USB serial (POSIX, no pyserial needed)
+# ---------------------------------------------------------------------------
+class PortBusy(Exception):
+    pass
+
+
+class Cube(object):
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+        self.buf = b""
+
+    def open(self):
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno == errno.EBUSY:
+                raise PortBusy(self.path)
+            raise
+        try:
+            import fcntl
+            fcntl.ioctl(fd, termios.TIOCEXCL)  # one writer at a time
+        except (OSError, AttributeError):
+            pass
+        tty.setraw(fd)
+        attrs = termios.tcgetattr(fd)
+        attrs[2] |= termios.CLOCAL | termios.CREAD
+        attrs[4] = termios.B115200
+        attrs[5] = termios.B115200
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        self.fd = fd
+        self.buf = b""
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd = None
+
+    def send(self, obj):
+        data = (json.dumps(obj, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        deadline = time.time() + 5
+        while data:
+            _, w, _ = select.select([], [self.fd], [], max(0.0, deadline - time.time()))
+            if not w:
+                raise OSError(errno.ETIMEDOUT, "write timeout")
+            try:
+                n = os.write(self.fd, data)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            data = data[n:]
+
+    def read_messages(self, timeout):
+        """Returns parsed JSON objects received within `timeout` seconds."""
+        msgs = []
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            r, _, _ = select.select([self.fd], [], [], max(0.0, remaining))
+            if r:
+                try:
+                    chunk = os.read(self.fd, 4096)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        chunk = b""
+                    else:
+                        raise
+                if chunk:
+                    self.buf += chunk
+                    while b"\n" in self.buf:
+                        line, self.buf = self.buf.split(b"\n", 1)
+                        line = line.strip()
+                        if line.startswith(b"{"):
+                            try:
+                                msgs.append(json.loads(line.decode("utf-8", "replace")))
+                            except ValueError:
+                                pass
+            if remaining <= 0:
+                return msgs
+
+    def wait_for(self, msg_type, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for m in self.read_messages(min(0.3, max(0.0, deadline - time.time()))):
+                if m.get("type") == msg_type:
+                    return m
+        return None
+
+
+def candidate_ports(port_setting):
+    if port_setting and port_setting != "auto":
+        return [port_setting] if os.path.exists(port_setting) else []
+    return sorted(glob.glob("/dev/cu.usbmodem*"))
+
+
+def connect(port_setting, quiet=False):
+    """Finds the cube by asking every candidate port for a hello reply.
+    Returns (Cube, hello) or (None, reason)."""
+    ports = candidate_ports(port_setting)
+    if not ports:
+        return None, "no-port"
+    reason = "no-reply"
+    for p in ports:
+        cube = Cube(p)
+        try:
+            cube.open()
+        except PortBusy:
+            reason = "busy"
+            continue
+        except OSError as e:
+            if not quiet:
+                log("無法開啟 %s：%s" % (p, e))
+            continue
+        try:
+            time.sleep(0.2)
+            cube.send({"type": "hello"})
+            hello = cube.wait_for("hello", 3.0)
+            if hello and hello.get("board") == BOARD_ID:
+                return cube, hello
+        except OSError:
+            pass
+        cube.close()
+    return None, reason
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+def explain_connect_failure(reason, port_setting):
+    if reason == "no-port":
+        print("找不到方塊的 USB 序列埠（/dev/cu.usbmodem*）。")
+        print("  - 確認 USB 線是「資料線」而不是只能充電的線")
+        print("  - 拔掉再插上，然後執行：ls /dev/cu.usbmodem*")
+        if port_setting and port_setting != "auto":
+            print("  - 設定檔指定的序列埠 %s 不存在，可把 config.json 的 port 改回 \"auto\"" % port_setting)
+    elif reason == "busy":
+        print("方塊正被另一個程式使用（多半是背景常駐程式）。")
+        print("  先暫停背景程式：python3 ai_usage_bridge.py --agent-stop")
+        print("  用完再啟動：    python3 ai_usage_bridge.py --agent-start")
+    else:
+        print("找到 USB 序列埠，但方塊沒有回應。")
+        print("  - 方塊是否已燒錄「SD2 AI Usage」韌體？（原廠時鐘韌體不會回應）")
+        print("  - 拔掉 USB 再插上後重試")
+
+
+def cmd_check(cfg):
+    ok = True
+    print("SD2 AI Usage 檢查工具 v%s" % VERSION)
+    print("Python %s  (%s)" % (sys.version.split()[0], sys.executable))
+    print("設定檔：%s" % CONFIG_PATH)
+    print("顯示的服務：%s" % ", ".join(cfg["providers"]))
+    print("")
+
+    cb = find_codexbar()
+    if not cb:
+        ok = False
+        print("[X] 找不到 CodexBar CLI。請安裝：brew install --cask steipete/tap/codexbar")
+    else:
+        print("[OK] CodexBar CLI：%s" % cb)
+        for pid in cfg["providers"]:
+            e = fetch_provider(cb, pid)
+            if e["error"]:
+                ok = False
+                print("[X] %-11s %s" % (pid, e["error"]))
+            else:
+                rows = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
+                print("[OK] %-11s %s" % (pid, rows))
+    print("")
+
+    ports = candidate_ports(cfg.get("port"))
+    print("USB 序列埠：%s" % (", ".join(ports) if ports else "（沒有）"))
+    cube, info = connect(cfg.get("port"), quiet=True)
+    if cube:
+        print("[OK] 方塊已連線：%s  韌體 %s  可用記憶體 %s bytes" %
+              (cube.path, info.get("fw"), info.get("heap")))
+        print("     顯示設定：%s" % json.dumps(info.get("config", {})))
+        cube.close()
+    else:
+        ok = False
+        print("[X] 方塊沒有連線")
+        explain_connect_failure(info, cfg.get("port"))
+    print("")
+    print("結果：%s" % ("全部正常" if ok else "有項目需要處理（看上面的 [X]）"))
+    return 0 if ok else 1
+
+
+def cmd_display(cfg, changes):
+    cfg["display"].update(changes)
+    save_config(cfg)
+    print("已存入設定：%s" % json.dumps(cfg["display"]))
+    cube, info = connect(cfg.get("port"), quiet=True)
+    if cube:
+        try:
+            msg = dict({"type": "config"}, **changes)
+            cube.send(msg)
+            reply = cube.wait_for("config", 3.0)
+            print("方塊已套用：%s" % json.dumps(reply.get("config") if reply else "（沒有回覆）"))
+        finally:
+            cube.close()
+        return 0
+    if info == "busy":
+        print("背景程式正在使用方塊，它會在約 5 秒內自動套用新設定。")
+        return 0
+    print("方塊目前沒有連線，下次連線時會自動套用。")
+    return 0
+
+
+def cmd_once(cfg, demo):
+    cube, info = connect(cfg.get("port"))
+    if not cube:
+        explain_connect_failure(info, cfg.get("port"))
+        return 1
+    try:
+        if cfg["display"]:
+            cube.send(dict({"type": "config"}, **cfg["display"]))
+            cube.wait_for("config", 2.0)
+        if demo:
+            providers = demo_providers()
+        else:
+            cb = find_codexbar()
+            if not cb:
+                print("找不到 CodexBar CLI。")
+                return 1
+            providers = fetch_all(cb, cfg["providers"])
+        cube.send(build_frame(providers, cfg["rotate_seconds"]))
+        ack = cube.wait_for("ack", 3.0)
+        print("已送出，方塊回覆：%s" % (json.dumps(ack) if ack else "（沒有回覆）"))
+        return 0 if ack else 1
+    finally:
+        cube.close()
+
+
+# ---------------------------------------------------------------------------
+# Screenshots (firmware 1.1.0+): the cube streams its screen buffer over USB
+# ---------------------------------------------------------------------------
+def grab_screen(cube, timeout=15.0):
+    """Returns (w, h, rgb565 big-endian bytes) of what the cube is showing."""
+    cube.read_messages(0.3)  # drop anything still queued
+    cube.buf = b""
+    cube.send({"type": "snap"})
+    deadline = time.time() + timeout
+    header = None
+    while header is None and time.time() < deadline:
+        r, _, _ = select.select([cube.fd], [], [], 0.2)
+        if r:
+            try:
+                cube.buf += os.read(cube.fd, 65536)
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+        while header is None and b"\n" in cube.buf:
+            line, cube.buf = cube.buf.split(b"\n", 1)
+            line = line.strip()
+            if not line.startswith(b"{"):
+                continue
+            try:
+                msg = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if msg.get("type") == "snap":
+                header = msg
+            elif msg.get("type") == "error":
+                raise RuntimeError("方塊回報錯誤：%s" % msg.get("message"))
+    if header is None:
+        raise RuntimeError("方塊沒有回應截圖指令（需要韌體 1.1.0 以上）")
+    need = int(header["bytes"])
+    data = cube.buf
+    last_progress = time.time()
+    while len(data) < need and time.time() < deadline:
+        r, _, _ = select.select([cube.fd], [], [], 0.2)
+        if r:
+            try:
+                chunk = os.read(cube.fd, 65536)
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                chunk = b""
+            if chunk:
+                data += chunk
+                last_progress = time.time()
+        elif time.time() - last_progress > 0.5:
+            # When the image ends on a full 64-byte USB packet, macOS holds that
+            # packet until more data arrives: ask for a reply to push it out.
+            cube.send({"type": "hello"})
+            last_progress = time.time()
+    if len(data) < need:
+        raise RuntimeError("截圖資料不完整（%d / %d bytes）" % (len(data), need))
+    cube.buf = data[need:]
+    return int(header["w"]), int(header["h"]), data[:need]
+
+
+def write_png(path, w, h, rgb565, swap_rb=False, scale=2):
+    """Writes an RGB565 frame as PNG (standard library only), scaled up `scale` times."""
+    rows = []
+    for y in range(h):
+        line = bytearray()
+        base = y * w * 2
+        for x in range(w):
+            v = (rgb565[base + 2 * x] << 8) | rgb565[base + 2 * x + 1]
+            r, g, b = (v >> 11) & 0x1F, (v >> 5) & 0x3F, v & 0x1F
+            if swap_rb:
+                r, b = b, r
+            px = bytes(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
+            line += px * scale
+        rows.extend([b"\x00" + bytes(line)] * scale)
+
+    def chunk(tag, payload):
+        body = tag + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w * scale, h * scale, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def agent_running():
+    r = launchctl("print", "gui/%d/%s" % (os.getuid(), LAUNCH_LABEL))
+    return r.returncode == 0
+
+
+def cmd_screenshot(cfg, path, all_pages, demo, scale):
+    paused = False
+    cube, info = connect(cfg.get("port"), quiet=True)
+    if not cube and info == "busy" and agent_running():
+        print("暫停背景程式以便截圖…")
+        cmd_agent("stop")
+        paused = True
+        time.sleep(1.0)
+        cube, info = connect(cfg.get("port"), quiet=True)
+    if not cube:
+        explain_connect_failure(info, cfg.get("port"))
+        if paused:
+            cmd_agent("start")
+        return 1
+
+    swap_rb = bool((info.get("config") or {}).get("swap_rb"))
+    saved = []
+    try:
+        if not all_pages:
+            w, h, data = grab_screen(cube)
+            write_png(path, w, h, data, swap_rb, scale)
+            saved.append(path)
+        else:
+            if demo:
+                providers = demo_providers()
+            else:
+                cb = find_codexbar()
+                if not cb:
+                    print("找不到 CodexBar CLI。")
+                    return 1
+                providers = fetch_all(cb, cfg["providers"])
+            stem, ext = os.path.splitext(path)
+            for i, prov in enumerate(providers, 1):
+                cube.send(build_frame([prov], 0))  # one page, no rotation
+                cube.wait_for("ack", 3.0)
+                time.sleep(0.3)
+                w, h, data = grab_screen(cube)
+                out = "%s-%d%s" % (stem, i, ext or ".png")
+                write_png(out, w, h, data, swap_rb, scale)
+                saved.append(out)
+            # Put the full rotation back (the background program does this too).
+            cube.send(build_frame(providers, cfg["rotate_seconds"]))
+            cube.wait_for("ack", 3.0)
+    except (RuntimeError, OSError) as e:
+        print("截圖失敗：%s" % e)
+        return 1
+    finally:
+        cube.close()
+        if paused:
+            cmd_agent("start")
+    for f in saved:
+        print("已存檔：%s" % os.path.abspath(f))
+    return 0
+
+
+def cmd_run(cfg, demo):
+    log("SD2 AI Usage bridge v%s 啟動（%s）" % (VERSION, "示範資料" if demo else
+                                              "服務：" + ", ".join(cfg["providers"])))
+    cube = None
+    providers = None
+    last_poll = 0.0
+    last_send = 0.0
+    last_scan = 0.0
+    last_reason = None
+    codexbar = None
+    mtime = config_mtime()
+    sent_display = None
+
+    while True:
+        now = time.time()
+        try:
+            # Pick up config changes (e.g. `--invert off` while running).
+            m = config_mtime()
+            if m != mtime:
+                mtime = m
+                cfg = load_config()
+                log("設定檔已更新")
+                last_poll = 0.0
+
+            if cube is None and now - last_scan >= SCAN_SECONDS:
+                last_scan = now
+                cube, info = connect(cfg.get("port"), quiet=True)
+                if cube:
+                    log("已連線到方塊 %s（韌體 %s）" % (cube.path, info.get("fw")))
+                    last_reason = None
+                    sent_display = None
+                    last_send = 0.0
+                elif info != last_reason:
+                    last_reason = info
+                    log({"no-port": "等待方塊插上 USB…",
+                         "busy": "方塊正被其他程式使用，稍後重試…",
+                         "no-reply": "找到序列埠但方塊沒有回應（韌體正確嗎？）"}.get(info, info))
+
+            if cube is not None:
+                if cfg["display"] and cfg["display"] != sent_display:
+                    cube.send(dict({"type": "config"}, **cfg["display"]))
+                    sent_display = dict(cfg["display"])
+                    log("已套用顯示設定 %s" % json.dumps(sent_display))
+
+                force = False
+                if demo:
+                    if now - last_send >= KEEPALIVE_SECONDS:
+                        providers = demo_providers()
+                        force = True
+                elif providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"])):
+                    codexbar = codexbar or find_codexbar()
+                    last_poll = now
+                    if codexbar:
+                        log("向 CodexBar 讀取用量…")
+                        providers = fetch_all(codexbar, cfg["providers"])
+                    else:
+                        log("找不到 CodexBar CLI（brew install --cask steipete/tap/codexbar）")
+                        providers = [{"name": "CodexBar", "updated": 0, "rows": [],
+                                      "error": MSG["not_found"]}]
+                    force = True
+
+                if providers and (force or now - last_send >= KEEPALIVE_SECONDS):
+                    cube.send(build_frame(providers, cfg["rotate_seconds"]))
+                    last_send = now
+
+                for msg in cube.read_messages(0.0):
+                    if msg.get("type") == "error":
+                        log("方塊回報錯誤：%s" % msg.get("message"))
+        except OSError as e:
+            if cube is not None:
+                log("與方塊的連線中斷（%s），等待重新連線…" % e)
+                cube.close()
+                cube = None
+        time.sleep(1.0)
+
+
+def launchctl(*args):
+    return subprocess.run(["launchctl"] + list(args), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, check=False)
+
+
+def cmd_agent(action):
+    if not os.path.exists(PLIST_PATH):
+        print("背景程式尚未安裝（找不到 %s）。請先執行 install.sh。" % PLIST_PATH)
+        return 1
+    domain = "gui/%d" % os.getuid()
+    if action == "stop":
+        launchctl("bootout", domain, PLIST_PATH)
+        print("背景程式已暫停。")
+    else:
+        launchctl("bootout", domain, PLIST_PATH)
+        r = launchctl("bootstrap", domain, PLIST_PATH)
+        if r.returncode != 0:
+            print("啟動失敗：%s" % r.stderr.decode("utf-8", "replace").strip())
+            return 1
+        print("背景程式已啟動。")
+    return 0
+
+
+def on_off(v):
+    v = v.strip().lower()
+    if v in ("on", "1", "true", "yes"):
+        return True
+    if v in ("off", "0", "false", "no"):
+        return False
+    raise argparse.ArgumentTypeError("請用 on 或 off")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="SD2 AI Usage bridge：CodexBar -> USB -> SD2 方塊")
+    ap.add_argument("--check", action="store_true", help="檢查 CodexBar 與方塊")
+    ap.add_argument("--demo", action="store_true", help="送出示範資料（不需要 CodexBar）")
+    ap.add_argument("--once", action="store_true", help="只送一次就結束")
+    ap.add_argument("--providers", help="逗號分隔：" + ",".join(PROVIDERS))
+    ap.add_argument("--rotate-seconds", type=int, help="多個服務時每頁停留秒數，0 = 不換頁")
+    ap.add_argument("--poll-seconds", type=int, help="多久向 CodexBar 讀一次（秒，最少 60）")
+    ap.add_argument("--port", help="指定序列埠，或 auto")
+    ap.add_argument("--save", action="store_true", help="把 --providers/--rotate-seconds/--poll-seconds/--port 存進設定檔")
+    ap.add_argument("--invert", type=on_off, metavar="on|off", help="顏色反相")
+    ap.add_argument("--swap-rb", type=on_off, metavar="on|off", help="紅藍互換")
+    ap.add_argument("--rotation", type=int, choices=[0, 1, 2, 3], help="畫面旋轉 0-3")
+    ap.add_argument("--brightness", type=int, metavar="0-100", help="背光亮度 %%")
+    ap.add_argument("--bl-active-high", type=on_off, metavar="on|off", help="背光極性（畫面全黑時才需要）")
+    ap.add_argument("--screenshot", metavar="FILE.png", help="把方塊目前的畫面存成 PNG")
+    ap.add_argument("--all-pages", action="store_true",
+                    help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
+    ap.add_argument("--scale", type=int, default=2, choices=[1, 2, 3, 4],
+                    help="搭配 --screenshot：放大倍數（預設 2）")
+    ap.add_argument("--agent-stop", action="store_true", help="暫停背景程式")
+    ap.add_argument("--agent-start", action="store_true", help="啟動背景程式")
+    ap.add_argument("--version", action="version", version=VERSION)
+    args = ap.parse_args()
+
+    if args.agent_stop:
+        return cmd_agent("stop")
+    if args.agent_start:
+        return cmd_agent("start")
+
+    cfg = load_config()
+    if args.providers:
+        plist = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
+        bad = [p for p in plist if p not in PROVIDERS]
+        if bad or not plist:
+            print("不認得的服務：%s。可用：%s" % (", ".join(bad) or "(空白)", ", ".join(PROVIDERS)))
+            return 2
+        cfg["providers"] = plist
+    if args.rotate_seconds is not None:
+        cfg["rotate_seconds"] = max(0, args.rotate_seconds)
+    if args.poll_seconds is not None:
+        cfg["poll_seconds"] = max(60, args.poll_seconds)
+    if args.port:
+        cfg["port"] = args.port
+    if args.save:
+        save_config(cfg)
+        print("已存入 %s：%s" % (CONFIG_PATH, json.dumps(
+            {k: cfg[k] for k in ("providers", "rotate_seconds", "poll_seconds", "port")},
+            ensure_ascii=False)))
+        return 0
+
+    changes = {}
+    if args.invert is not None:
+        changes["invert"] = args.invert
+    if args.swap_rb is not None:
+        changes["swap_rb"] = args.swap_rb
+    if args.rotation is not None:
+        changes["rotation"] = args.rotation
+    if args.brightness is not None:
+        changes["brightness"] = max(0, min(100, args.brightness))
+    if args.bl_active_high is not None:
+        changes["bl_active_high"] = args.bl_active_high
+    if changes:
+        return cmd_display(cfg, changes)
+
+    if args.screenshot:
+        return cmd_screenshot(cfg, args.screenshot, args.all_pages, args.demo, args.scale)
+    if args.check:
+        return cmd_check(cfg)
+    if args.once:
+        return cmd_once(cfg, args.demo)
+    try:
+        cmd_run(cfg, args.demo)
+    except KeyboardInterrupt:
+        print("")
+        log("已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

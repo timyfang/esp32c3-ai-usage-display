@@ -1,0 +1,59 @@
+// Shared data model for the SD2 AI Usage firmware.
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define FW_VERSION "1.1.0"
+#define BOARD_ID   "sd2-c3"
+
+static const uint8_t MAX_PROVIDERS = 6;
+static const uint8_t MAX_ROWS = 3;
+
+// Mac bridge is considered gone when no frame arrived for this long.
+// The bridge re-sends its last frame every 30 s.
+static const uint32_t LINK_TIMEOUT_MS = 120000;
+
+struct UsageRow {
+  char label[48];      // UTF-8 (Chinese labels are 3 bytes per character)
+  float pct;            // used, 0..100
+  uint32_t resetEpoch;  // UTC seconds, 0 = unknown
+  uint32_t windowMin;   // window length in minutes, 0 = unknown
+};
+
+struct ProviderView {
+  char name[24];
+  char error[128];      // UTF-8; non-empty -> show error screen for this provider
+  uint32_t updatedEpoch;  // when CodexBar last fetched this data (UTC), 0 = unknown
+  uint8_t rowCount;
+  UsageRow rows[MAX_ROWS];
+};
+
+struct DisplayConfig {
+  bool invert = true;       // ST7789 IPS panels usually need colour inversion
+  uint8_t rotation = 0;     // 0..3
+  bool swapRB = false;      // swap red/blue if colours look wrong
+  uint8_t brightness = 80;  // 0..100 %
+  bool blActiveHigh = false;  // this board: backlight on when GPIO is LOW
+};
+
+struct AppState {
+  ProviderView providers[MAX_PROVIDERS];
+  uint8_t providerCount = 0;
+  bool hasData = false;
+
+  uint32_t syncEpoch = 0;    // host UTC time at last sync
+  uint32_t syncMillis = 0;   // millis() at last sync
+  int32_t tzOffsetMin = 0;   // host local-time offset from UTC, minutes
+
+  uint32_t lastFrameMillis = 0;
+  uint16_t rotateSec = 10;   // 0 = no automatic page change
+  uint8_t active = 0;
+  uint32_t lastRotateMillis = 0;
+};
+
+// Current UTC epoch derived from the last host sync, or 0 if never synced.
+inline uint32_t stateNowEpoch(const AppState& st, uint32_t nowMs) {
+  if (st.syncEpoch == 0) return 0;
+  return st.syncEpoch + (uint32_t)((nowMs - st.syncMillis) / 1000UL);
+}

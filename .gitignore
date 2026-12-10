@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# PlatformIO build output and downloaded libraries
+firmware/.pio/
+firmware/.vscode/
+
+# Flash backups contain the cube's own Wi-Fi settings: never commit them
+backup/
+*.bin
+
+# Personal settings written by install.sh / --save
+mac/config.json
+mac/config.json.tmp
+__pycache__/
+
+# Source fonts for tools/make_fonts.py (download them yourself)
+tools/fonts-src/

@@ -1,0 +1,128 @@
+#include "protocol.h"
+
+#include <ArduinoJson.h>
+#include <string.h>
+
+// Copies UTF-8 text, dropping control characters and never cutting a
+// multi-byte character in half.
+static void copyStr(char* dst, size_t dstLen, const char* src) {
+  if (!src) src = "";
+  size_t j = 0;
+  while (*src) {
+    uint8_t c = (uint8_t)*src;
+    size_t n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (j + n >= dstLen) break;
+    if (n == 1) {
+      dst[j++] = (c >= 0x20 && c != 0x7F) ? (char)c : ' ';
+      src++;
+      continue;
+    }
+    size_t k = 0;
+    while (k < n && src[k]) k++;
+    if (k < n) break;  // truncated sequence at the end of the input
+    memcpy(dst + j, src, n);
+    j += n;
+    src += n;
+  }
+  dst[j] = '\0';
+}
+
+static float clampPct(float v) {
+  if (!(v >= 0.0f)) return 0.0f;  // also catches NaN
+  if (v > 100.0f) return 100.0f;
+  return v;
+}
+
+static void parseUsage(JsonDocument& doc, AppState& st, uint32_t nowMs) {
+  JsonArray arr = doc["providers"].as<JsonArray>();
+  uint8_t n = 0;
+  for (JsonObject p : arr) {
+    if (n >= MAX_PROVIDERS) break;
+    ProviderView& v = st.providers[n];
+    memset(&v, 0, sizeof(v));
+    copyStr(v.name, sizeof(v.name), p["name"] | "?");
+    copyStr(v.error, sizeof(v.error), p["error"] | "");
+    v.updatedEpoch = p["updated"] | 0UL;
+
+    uint8_t r = 0;
+    for (JsonObject row : p["rows"].as<JsonArray>()) {
+      if (r >= MAX_ROWS) break;
+      UsageRow& u = v.rows[r];
+      copyStr(u.label, sizeof(u.label), row["label"] | "");
+      u.pct = clampPct(row["pct"] | 0.0f);
+      u.resetEpoch = row["reset"] | 0UL;
+      u.windowMin = row["win"] | 0UL;
+      r++;
+    }
+    v.rowCount = r;
+    n++;
+  }
+  st.providerCount = n;
+
+  uint32_t hostNow = doc["now"] | 0UL;
+  if (hostNow > 0) {
+    st.syncEpoch = hostNow;
+    st.syncMillis = nowMs;
+  }
+  st.tzOffsetMin = doc["tz"] | st.tzOffsetMin;
+  st.rotateSec = doc["rotate"] | st.rotateSec;
+
+  if (!st.hasData) st.lastRotateMillis = nowMs;
+  st.hasData = true;
+  st.lastFrameMillis = nowMs;
+  if (st.active >= st.providerCount) st.active = 0;
+}
+
+static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
+  bool changed = false;
+  if (doc["invert"].is<bool>()) {
+    bool v = doc["invert"];
+    changed |= (v != cfg.invert);
+    cfg.invert = v;
+  }
+  if (doc["rotation"].is<int>()) {
+    int v = doc["rotation"];
+    uint8_t r = (uint8_t)(((v % 4) + 4) % 4);
+    changed |= (r != cfg.rotation);
+    cfg.rotation = r;
+  }
+  if (doc["swap_rb"].is<bool>()) {
+    bool v = doc["swap_rb"];
+    changed |= (v != cfg.swapRB);
+    cfg.swapRB = v;
+  }
+  if (doc["brightness"].is<int>()) {
+    int v = doc["brightness"];
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    changed |= ((uint8_t)v != cfg.brightness);
+    cfg.brightness = (uint8_t)v;
+  }
+  if (doc["bl_active_high"].is<bool>()) {
+    bool v = doc["bl_active_high"];
+    changed |= (v != cfg.blActiveHigh);
+    cfg.blActiveHigh = v;
+  }
+  return changed;
+}
+
+MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cfg,
+                   uint32_t nowMs, bool& cfgChanged) {
+  cfgChanged = false;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line, len);
+  if (err) return MsgType::Invalid;
+
+  const char* type = doc["type"] | "";
+  if (strcmp(type, "usage") == 0) {
+    parseUsage(doc, st, nowMs);
+    return MsgType::Usage;
+  }
+  if (strcmp(type, "config") == 0) {
+    cfgChanged = parseConfig(doc, cfg);
+    return MsgType::Config;
+  }
+  if (strcmp(type, "hello") == 0) return MsgType::Hello;
+  if (strcmp(type, "snap") == 0) return MsgType::Snap;
+  return MsgType::Invalid;
+}
