@@ -44,8 +44,8 @@ DIGITS = "0123456789"
 # (C symbol, weight, pixel size, character set)
 FONTS = [
     ("FONT_TITLE_22", "Bold", 22, "text"),
-    ("FONT_LABEL_16", "Medium", 16, "text"),
-    ("FONT_SMALL_14", "Medium", 14, "text"),
+    ("FONT_LABEL_16", "Bold", 16, "text"),
+    ("FONT_SMALL_15", "Bold", 15, "text"),   # bold reads better on the small panel
     ("FONT_NUM_28", "Bold", 28, "digits"),
     ("FONT_NUM_48", "Bold", 48, "digits"),
 ]

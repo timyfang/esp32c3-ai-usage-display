@@ -116,7 +116,7 @@ cd ~/sd2-ai-usage/firmware && PORT=$(ls /dev/cu.usbmodem* | head -n 1) && pio ru
 cd ~/sd2-ai-usage/mac && python3 ai_usage_bridge.py --demo --once
 ```
 
-示範資料有三頁：Claude（三條額度）、ChatGPT（兩張卡片）、Copilot（圓環）。問使用者畫面是否顯示 Claude 頁、三條綠／黃／紅進度條、黑色背景。依他的回答調整（設定會存進方塊和 `mac/config.json`）：
+示範資料有三頁：Claude（三條額度）、ChatGPT（兩列）、Copilot（圓環）。問使用者畫面是否顯示 Claude 頁、三條綠／黃／紅進度條、黑色背景。依他的回答調整（設定會存進方塊和 `mac/config.json`）：
 
 | 使用者看到 | 指令（在 `~/sd2-ai-usage/mac` 執行，指令前加 `cd ~/sd2-ai-usage/mac && `） |
 | --- | --- |

@@ -9,9 +9,9 @@
 
 // Layouts (240 x 240):
 //   header   y   0..40   accent pill, service name, local clock
-//   content  y  44..212  1 row  -> ring gauge
-//                        2 rows -> two cards
-//                        3 rows -> three compact rows
+//   content  y  42..212  1 row  -> ring gauge
+//                        2 rows -> two roomy rows split by a hairline
+//                        3 rows -> three compact rows (number beside the text)
 //   footer   y 214..240  status dot + "n 分鐘前更新", page indicator
 //
 // Every user-visible string lives in this file (and in the display-string
@@ -34,12 +34,14 @@ static uint16_t C(uint16_t c) {
   return (uint16_t)(((c & 0x001F) << 11) | (c & 0x07E0) | ((c & 0xF800) >> 11));
 }
 
-static const uint16_t COL_BG     = rgb(6, 7, 10);
-static const uint16_t COL_CARD   = rgb(24, 27, 34);
+// Pure black background and bright greys: the IPS panel washes dark greys
+// out, so secondary text sits well above mid-grey to stay readable.
+static const uint16_t COL_BG     = rgb(0, 0, 0);
+static const uint16_t COL_LINE   = rgb(36, 39, 46);
 static const uint16_t COL_TRACK  = rgb(44, 48, 57);
-static const uint16_t COL_TEXT   = rgb(242, 244, 247);
-static const uint16_t COL_MUTED  = rgb(160, 167, 178);
-static const uint16_t COL_DIM    = rgb(104, 111, 123);
+static const uint16_t COL_TEXT   = rgb(255, 255, 255);
+static const uint16_t COL_MUTED  = rgb(214, 218, 225);
+static const uint16_t COL_DIM    = rgb(160, 166, 176);
 static const uint16_t COL_GREEN  = rgb(48, 209, 88);
 static const uint16_t COL_YELLOW = rgb(255, 214, 10);
 static const uint16_t COL_ORANGE = rgb(255, 159, 10);
@@ -55,7 +57,7 @@ static const int CONTENT_W = W - 2 * PAD;
 enum Font : uint8_t { F_TITLE, F_LABEL, F_SMALL, F_NUM, F_NUM_XL, F_COUNT };
 
 static const uint8_t* const FONT_DATA[F_COUNT] = {
-  FONT_TITLE_22, FONT_LABEL_16, FONT_SMALL_14, FONT_NUM_28, FONT_NUM_48,
+  FONT_TITLE_22, FONT_LABEL_16, FONT_SMALL_15, FONT_NUM_28, FONT_NUM_48,
 };
 
 static TFT_eSPI* s_fontOwner = nullptr;
@@ -162,7 +164,8 @@ static void formatCountdown(char* out, size_t len, uint32_t resetEpoch, uint32_t
   long d = secs / 86400;
   long h = (secs % 86400) / 3600;
   long m = (secs % 3600) / 60;
-  if (d > 0)      snprintf(out, len, "%ld 天 %ld 小時後重置", d, h);
+  if (d >= 7)     snprintf(out, len, "%ld 天後重置", d);  // monthly quotas: hours add noise
+  else if (d > 0) snprintf(out, len, "%ld 天 %ld 小時後重置", d, h);
   else if (h > 0) snprintf(out, len, "%ld 小時 %ld 分後重置", h, m);
   else            snprintf(out, len, "%ld 分鐘後重置", m < 1 ? 1L : m);
 }
@@ -234,18 +237,20 @@ static void drawResetLine(TFT_eSPI& g, int x, int rightX, int baseY, const Usage
 }
 
 static void drawRow(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint32_t now,
-                    int32_t tz, uint16_t bg, bool roomy) {
+                    int32_t tz, bool roomy) {
   const int right = x + w;
-  if (roomy) {  // inside a card (two rows)
-    text(g, F_LABEL, L_BASELINE, COL_MUTED, bg, row.label, x, y0 + 25);
-    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 29, row.pct, bg);
-    drawBar(g, x, y0 + 38, w, 10, row, now, bg);
-    drawResetLine(g, x, right, y0 + 69, row, now, tz, bg);
-  } else {      // compact (three rows, 57 px apart)
-    text(g, F_LABEL, L_BASELINE, COL_MUTED, bg, row.label, x, y0 + 15);
-    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 19, row.pct, bg);
-    drawBar(g, x, y0 + 25, w, 8, row, now, bg);
-    drawResetLine(g, x, right, y0 + 48, row, now, tz, bg);
+  if (roomy) {  // two rows, 86 px apart: label + number, bar, countdown + reset time
+    text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 22);
+    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 26, row.pct, COL_BG);
+    drawBar(g, x, y0 + 36, w, 10, row, now, COL_BG);
+    drawResetLine(g, x, right, y0 + 68, row, now, tz, COL_BG);
+  } else {      // three rows, 57 px apart: label over countdown, number beside them, bar below
+    char cd[48];
+    formatCountdown(cd, sizeof(cd), row.resetEpoch, now);
+    text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 14);
+    if (cd[0]) text(g, F_SMALL, L_BASELINE, COL_DIM, COL_BG, cd, x, y0 + 33);
+    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 30, row.pct, COL_BG);
+    drawBar(g, x, y0 + 42, w, 6, row, now, COL_BG);
   }
 }
 
@@ -453,13 +458,12 @@ void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs) {
     drawRing(g, v.rows[0], now, st.tzOffsetMin);
   } else if (v.rowCount == 2) {
     for (uint8_t i = 0; i < 2; i++) {
-      const int y0 = 44 + i * 86;
-      g.fillSmoothRoundRect(PAD - 4, y0, CONTENT_W + 8, 80, 12, C(COL_CARD), C(COL_BG));
-      drawRow(g, PAD + 6, CONTENT_W - 12, y0, v.rows[i], now, st.tzOffsetMin, COL_CARD, true);
+      drawRow(g, PAD, CONTENT_W, 44 + i * 86, v.rows[i], now, st.tzOffsetMin, true);
     }
+    g.drawFastHLine(PAD, 126, CONTENT_W, C(COL_LINE));
   } else {
     for (uint8_t i = 0; i < v.rowCount && i < 3; i++) {
-      drawRow(g, PAD, CONTENT_W, 44 + i * 57, v.rows[i], now, st.tzOffsetMin, COL_BG, false);
+      drawRow(g, PAD, CONTENT_W, 42 + i * 57, v.rows[i], now, st.tzOffsetMin, false);
     }
   }
 
