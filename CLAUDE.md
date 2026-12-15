@@ -151,6 +151,8 @@ cd ~/sd2-ai-usage/mac && bash install.sh claude codex
 | `Resource busy` 或燒錄連不上 | `python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --agent-stop` 暫停背景程式，燒完再 `--agent-start` |
 | `--check` 說方塊沒有回應 | 方塊仍是原廠韌體或燒錄失敗，重做第 3 步 |
 | 方塊顯示「無法讀取用量」 | 下方英文訊息來自 CodexBar，多半是登入過期，請使用者在 CodexBar 重新登入 |
+| Claude 頁「無法讀取用量」（cookies、Refresh 之類的訊息） | 先看 `claude auth status`；`loggedIn` 是 `false` 就請使用者自己執行 `claude auth login`（和桌面版 Claude 的登入是分開的） |
+| Antigravity 頁「沒有即時用量資料」 | CodexBar 只有離線資料（`usageKnown: false`）；看紀錄檔裡的 `CodexBar：…`，通常是缺少 `agy`（CodexBar 0.87.0 起只透過它讀取）：徵得同意後 `brew install --cask antigravity-cli`，還是讀不到再請使用者執行 `agy login` |
 | 底部紅字「Mac 未連線」 | 背景程式沒在跑或 USB 鬆脫：`launchctl print gui/$(id -u)/com.sd2.ai-usage-bridge \| head -n 20`，必要時重跑 `install.sh` |
 | 中文字變成方框 | 該字沒收進字型：`tools/make_fonts.py` 重新產生後重燒（見 `燒錄說明.md`） |
 

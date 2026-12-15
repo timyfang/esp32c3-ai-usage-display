@@ -217,7 +217,9 @@ tail -n 30 ~/Library/Logs/sd2-ai-usage.log                          # 看背景�
 | 編譯出現 `Bad CPU type in executable` | Apple 晶片的 Mac 要裝 Rosetta 2：`softwareupdate --install-rosetta --agree-to-license` |
 | `--check` 說「找到 USB 序列埠，但方塊沒有回應」 | 方塊還是原廠韌體，或韌體開機就當機；重做第 3 步（見 [燒錄說明.md](燒錄說明.md#疑難排解)） |
 | `--check` 的某個服務是 `[X]` | 到 CodexBar 確認那個服務已登入；用 `codexbar usage --provider <代號> --json` 直接測試 |
-| 方塊顯示「無法讀取用量」 | 照下方的英文訊息處理，多半是 CodexBar 登入過期 |
+| 方塊顯示「無法讀取用量」 | 照下方的訊息處理，多半是 CodexBar 登入過期 |
+| Claude 頁顯示「無法讀取用量」 | 先執行 `claude auth status`；`loggedIn` 是 `false` 就執行 `claude auth login` 重新登入。終端機版和桌面版 Claude 的登入是分開的 |
+| Antigravity 頁顯示「沒有即時用量資料」 | CodexBar 只讀得到離線資料，沒有真正的用量；原因寫在紀錄檔裡，通常是缺少 `agy` 指令（CodexBar 0.87.0 起只透過它讀取）：`brew install --cask antigravity-cli`，還是讀不到再執行 `agy login` |
 | 底部紅字「Mac 未連線」 | Mac 睡眠中、USB 鬆脫，或背景程式停了：`--agent-start`，或看紀錄檔 |
 | 中文字變成方框 | 那個字沒收進字型，見 [燒錄說明.md](燒錄說明.md#改了文字之後) |
 

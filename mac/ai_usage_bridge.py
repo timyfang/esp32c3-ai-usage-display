@@ -37,7 +37,7 @@ import time
 import tty
 import zlib
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 BOARD_ID = "sd2-c3"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,6 +83,7 @@ MSG = {
     "unexpected": "CodexBar 輸出格式不符",
     "error": "CodexBar 錯誤",
     "no_limits": "沒有回報任何額度",
+    "no_live": "沒有即時用量資料",
     "not_found": "這台 Mac 找不到 CodexBar",
 }
 # --- display strings (zh-TW) end -------------------------------------------
@@ -259,11 +260,11 @@ def fetch_provider(codexbar, pid):
 
     usage = item.get("usage") or {}
     rows = []
-    extra = usage.get("extraRateWindows") or []
+    windows = [x for x in usage.get("extraRateWindows") or [] if isinstance(x, dict)]
+    # CodexBar's offline fallback reports 0 % with "usageKnown": false: not a real reading.
+    extra = [x for x in windows if x.get("usageKnown") is not False]
     if pid == "antigravity" and extra:
         for i, x in enumerate(extra):
-            if not isinstance(x, dict):
-                continue
             r = window_to_row(pid, zh_title(x.get("title")) or titles[min(i, 2)],
                               x.get("window"), i)
             if r:
@@ -273,10 +274,13 @@ def fetch_provider(codexbar, pid):
             r = window_to_row(pid, titles[i], usage.get(key), i)
             if r:
                 rows.append(r)
+    if not rows:
+        entry["error"] = MSG["no_live"] if len(extra) < len(windows) else MSG["no_limits"]
+        if item.get("diagnostic"):
+            log("  %-11s CodexBar：%s" % (pid, clean_text(item["diagnostic"], 300)))
+        return entry
     entry["rows"] = rows[:3]
     entry["updated"] = parse_iso(usage.get("updatedAt")) or int(time.time())
-    if not rows:
-        entry["error"] = MSG["no_limits"]
     return entry
 
 
