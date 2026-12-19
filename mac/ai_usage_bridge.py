@@ -26,6 +26,7 @@ import errno
 import fcntl
 import glob
 import json
+import math
 import os
 import plistlib
 import re
@@ -318,28 +319,33 @@ def parse_codexbar_pace(pace_obj):
         return None
     try:
         delta = max(-100, min(100, round(float(pace_obj.get("deltaPercent") or 0))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         delta = 0
     will_last = pace_obj.get("willLastToReset")
     runout = (will_last is False)
     try:
         eta = max(0, round(float(pace_obj.get("etaSeconds") or 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         eta = 0
     return {"pd": delta, "pr": runout, "pe": eta if runout else 0}
 
 
 def window_to_row(pid, label, w, index, pace_obj=None, now_epoch=None):
-    if not isinstance(w, dict) or "usedPercent" not in w:
+    if not isinstance(w, dict) or w.get("usageKnown") is False:
+        return None
+    value = w.get("usedPercent")
+    if isinstance(value, bool):
         return None
     try:
-        pct = float(w.get("usedPercent") or 0.0)
-    except (TypeError, ValueError):
-        pct = 0.0
+        pct = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(pct) or pct < 0:
+        return None
     win = w.get("windowMinutes")
     if not isinstance(win, int) or win <= 0:
         win = default_window_minutes(pid, index)
-    pct_clamped = round(max(0.0, min(100.0, pct)), 1)
+    pct_clamped = 100.0 if pct >= 100 else min(99.9, round(pct, 1))
     reset_ep = parse_iso(w.get("resetsAt"))
     row = {
         "label": clean_text(label, 47),
@@ -463,8 +469,9 @@ def fetch_provider(codexbar, pid):
         return entry
 
     items = data if isinstance(data, list) else [data]
-    item = next((i for i in items if isinstance(i, dict) and i.get("provider") == pid),
-                items[0] if items else {})
+    item = next((i for i in items if isinstance(i, dict) and i.get("provider") == pid), None)
+    if item is None and len(items) == 1 and isinstance(items[0], dict) and "provider" not in items[0]:
+        item = items[0]  # Some older CLI versions return one unlabelled record.
     if not isinstance(item, dict):
         entry["error"], entry["hint"] = translate_error(pid, MSG["unexpected"])
         return entry
@@ -477,7 +484,10 @@ def fetch_provider(codexbar, pid):
         entry["error"], entry["hint"] = translate_error(pid, raw, diag)
         return entry
 
-    usage = item.get("usage") or {}
+    usage = item.get("usage")
+    if not isinstance(usage, dict) or not isinstance(usage.get("extraRateWindows") or [], list):
+        entry["error"], entry["hint"] = translate_error(pid, MSG["unexpected"])
+        return entry
     pace_map = item.get("pace")
     if not isinstance(pace_map, dict):
         pace_map = {}
@@ -485,7 +495,7 @@ def fetch_provider(codexbar, pid):
     windows = [x for x in usage.get("extraRateWindows") or [] if isinstance(x, dict)]
     # CodexBar's offline fallback reports 0 % with "usageKnown": false: not a real reading.
     extra = [x for x in windows if x.get("usageKnown") is not False]
-    if pid == "antigravity" and extra:
+    if pid == "antigravity" and windows:
         for i, x in enumerate(extra):
             r = window_to_row(pid, zh_title(x.get("title")) or titles[min(i, 2)],
                               x.get("window"), i)

@@ -95,6 +95,42 @@ class TestSpec1UsbRecovery(unittest.TestCase):
 
 
 class TestSpec2StaleDiffAndLogRotation(unittest.TestCase):
+    def test_invalid_readings_do_not_become_zero_or_replace_last_good(self):
+        import json
+
+        def fetch(item):
+            proc = mock.Mock(stdout=json.dumps([item]).encode())
+            with mock.patch("subprocess.run", return_value=proc):
+                return bridge.fetch_provider("/mock", "claude")
+
+        cache = bridge.ProviderCache()
+        good = fetch({"provider": "claude", "usage": {"primary": {"usedPercent": 37}}})
+        cache.apply("claude", good)
+        for pct in (None, False, "n/a", "nan", "inf", -1):
+            bad = fetch({"provider": "claude", "usage": {"primary": {"usedPercent": pct}}})
+            self.assertTrue(bad["error"], pct)
+            self.assertFalse(bad["rows"])
+        cached = cache.apply("claude", bad)
+        self.assertTrue(cached["stale"])
+        self.assertEqual(cached["rows"][0]["pct"], 37)
+        for item in ({"provider": "codex", "usage": good},
+                     {"provider": "claude", "usage": [{}]},
+                     {"provider": "claude", "usage": {"extraRateWindows": 1}}):
+            self.assertEqual(fetch(item)["error"], bridge.MSG["unexpected"])
+        zero = fetch({"provider": "claude", "usage": {"primary": {"usedPercent": 0}}})
+        self.assertEqual(zero["rows"][0]["pct"], 0.0)
+
+    def test_unavailable_antigravity_does_not_fall_back_to_placeholder(self):
+        import json
+        item = {"provider": "antigravity", "usage": {
+            "extraRateWindows": [{"usageKnown": False, "window": {"usedPercent": 0}}],
+            "primary": {"usedPercent": 0},
+        }}
+        with mock.patch("subprocess.run", return_value=mock.Mock(stdout=json.dumps(item).encode())):
+            entry = bridge.fetch_provider("/mock", "antigravity")
+        self.assertTrue(entry["error"])
+        self.assertFalse(entry["rows"])
+
     def test_cli_does_not_rotate_another_process_log(self):
         with tempfile.TemporaryDirectory() as td:
             logp = os.path.join(td, "agent.log")
