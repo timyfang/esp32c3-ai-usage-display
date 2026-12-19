@@ -16,6 +16,14 @@ import ai_usage_bridge as bridge
 
 
 class TestSpec1UsbRecovery(unittest.TestCase):
+    def test_auto_recovery_does_not_reset_multiple_boards(self):
+        ports = ["/mock/A", "/mock/B"]
+        with mock.patch.object(bridge, "candidate_ports", return_value=ports), \
+             mock.patch.object(bridge, "espressif_usb_ports", return_value=ports), \
+             mock.patch.object(bridge, "pulse_normal_reset") as pulse:
+            self.assertFalse(bridge.try_recover_unresponsive_cube("auto"))
+            pulse.assert_not_called()
+
     def test_closed_port_fails_as_disconnected(self):
         cube = bridge.Cube("/mock")
         with self.assertRaises(OSError):
@@ -87,6 +95,16 @@ class TestSpec1UsbRecovery(unittest.TestCase):
 
 
 class TestSpec2StaleDiffAndLogRotation(unittest.TestCase):
+    def test_cli_does_not_rotate_another_process_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            logp = os.path.join(td, "agent.log")
+            with open(logp, "wb") as agent, mock.patch.object(bridge, "_LOG_PATH", logp):
+                agent.write(b"1234")
+                agent.flush()
+                self.assertFalse(bridge.rotate_log_if_needed(max_bytes=4))
+                self.assertTrue(os.path.exists(logp))
+                self.assertFalse(os.path.exists(logp + ".1"))
+
     def test_provider_cache_degrades_then_errors_then_recovers(self):
         cache = bridge.ProviderCache(grace_polls=3)
         good = {"name": "Claude", "updated": 1000, "error": "", "hint": "", "stale": False,

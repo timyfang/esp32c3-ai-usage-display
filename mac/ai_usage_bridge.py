@@ -36,9 +36,11 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 VERSION = "2.0.0"
 BOARD_ID = "sd2-c3"
@@ -138,7 +140,7 @@ CODEXBAR_TIMEOUT = 60
 MAX_FRAME_BYTES = 4000   # firmware line buffer is 4096
 
 _LOG_PATH = DEFAULT_LOG_PATH
-_LAST_ROTATE_CHECK = 0.0
+_LOG_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +167,10 @@ def rotate_log_if_needed(path=None, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUP_
     except (OSError, ValueError, AttributeError):
         stdout_same = False
 
+    # CLI commands and tests must not rename the live agent's output file.
+    if path is None and not stdout_same:
+        return False
+
     try:
         for i in range(backups, 0, -1):
             src = f"{target}.{i - 1}" if i > 1 else target
@@ -186,12 +192,9 @@ def rotate_log_if_needed(path=None, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUP_
 
 
 def log(msg):
-    global _LAST_ROTATE_CHECK
-    now = time.time()
-    if now - _LAST_ROTATE_CHECK >= 30.0:
-        _LAST_ROTATE_CHECK = now
+    with _LOG_LOCK:
         rotate_log_if_needed()
-    print("{}  {}".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+        print("{}  {}".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
 def ascii_only(s, limit):
@@ -1018,13 +1021,11 @@ def try_recover_unresponsive_cube(port_setting):
         return False
     esp_ports = set(espressif_usb_ports())
     targets = [p for p in ports if p in esp_ports]
-    if not targets:
+    if len(targets) != 1:
+        # Other ESP boards can have the same VID/PID. Never reset them all.
         return False
-    recovered = False
-    for p in targets:
-        log(f"偵測到方塊無回應，嘗試透過 USB 重置 {p}…")
-        if pulse_normal_reset(p):
-            recovered = True
+    log(f"偵測到方塊無回應，嘗試透過 USB 重置 {targets[0]}…")
+    recovered = pulse_normal_reset(targets[0])
     if recovered:
         time.sleep(1.5)
     return recovered
@@ -1348,6 +1349,11 @@ def cmd_run(cfg, demo):
     sent_display = None
     ipc_sock = open_ipc_socket()
     pending_alert = None
+    # Only this thread owns the serial port and cache. At most one batch
+    # runs in the background, even if a provider takes longer than a poll.
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="codexbar")
+    poll = None
+    requested = ()
 
     try:
         while True:
@@ -1361,10 +1367,13 @@ def cmd_run(cfg, demo):
                 m = config_mtime()
                 if m != mtime:
                     mtime = m
+                    old_providers = cfg["providers"]
                     cfg = load_config()
+                    if cfg["providers"] != old_providers:
+                        providers = None
+                        last_poll = 0.0
                     cache.grace_polls = max(1, int(cfg.get("stale_grace_polls", 3)))
                     log("設定檔已更新")
-                    last_poll = 0.0
                     last_sent_sig = None
 
                 if cube is None and now - last_scan >= SCAN_SECONDS:
@@ -1396,6 +1405,14 @@ def cmd_run(cfg, demo):
                             no_reply_streak = 0
 
                 if cube is not None:
+                    for msg in cube.read_messages(0.0):
+                        if msg.get("type") == "error":
+                            log("方塊回報錯誤：{}".format(msg.get("message")))
+                        elif msg.get("type") == "hello" and msg.get("board") == BOARD_ID:
+                            # A reboot can leave the Mac's file descriptor open.
+                            sent_display = sent_screen_off = last_sent_sig = None
+                            last_send = last_lock_check = 0.0
+
                     if cfg["display"] and cfg["display"] != sent_display:
                         cube.send(dict({"type": "config"}, **cfg["display"]))
                         sent_display = dict(cfg["display"])
@@ -1418,23 +1435,31 @@ def cmd_run(cfg, demo):
 
                     if pending_alert is not None:
                         cube.send(pending_alert)
-                        last_send = now
                         log("已推送事件提醒：%s" % (
                             "清除" if pending_alert.get("clear") else pending_alert.get("title", "")
                         ))
                         pending_alert = None
 
+                    poll_interval = max(60, int(cfg["poll_seconds"]))
+                    if poll is not None and poll.done():
+                        finished, poll = poll, None
+                        result = finished.result()
+                        if requested == tuple(cfg["providers"]):
+                            providers = [cache.apply(pid, entry)
+                                         for pid, entry in zip(requested, result)]
+                            if now - last_poll >= poll_interval:
+                                last_poll = now  # No immediate retries after lengthy timeouts.
+
                     if demo:
                         if providers is None or now - last_full_send >= KEEPALIVE_SECONDS:
                             providers = demo_providers()
-                    elif (not mac_sleeping) and (
-                        providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"]))
-                    ):
+                    elif poll is None and not mac_sleeping and now - last_poll >= poll_interval:
                         codexbar = codexbar or find_codexbar()
                         last_poll = now
                         if codexbar:
                             log("向 CodexBar 讀取用量…")
-                            providers = fetch_all(codexbar, cfg["providers"], cache=cache)
+                            requested = tuple(cfg["providers"])
+                            poll = worker.submit(fetch_all, codexbar, requested)
                         else:
                             log("找不到 CodexBar CLI（brew install --cask steipete/tap/codexbar）")
                             providers = [{"name": "CodexBar", "updated": 0, "rows": [],
@@ -1451,13 +1476,10 @@ def cmd_run(cfg, demo):
                             last_sent_sig = sig
                             last_full_send = now
                             last_send = now
-                        elif now - last_send >= KEEPALIVE_SECONDS:
-                            cube.send(build_ping())
-                            last_send = now
-
-                    for msg in cube.read_messages(0.0):
-                        if msg.get("type") == "error":
-                            log("方塊回報錯誤：{}".format(msg.get("message")))
+                    if now - last_send >= KEEPALIVE_SECONDS:
+                        # Keep the clock and night mode current even during the first poll.
+                        cube.send(build_ping())
+                        last_send = now
             except OSError as e:
                 if cube is not None:
                     log(f"與方塊的連線中斷（{e}），等待重新連線…")
@@ -1471,6 +1493,7 @@ def cmd_run(cfg, demo):
             else:
                 time.sleep(1.0)
     finally:
+        worker.shutdown(wait=False)
         if cube is not None:
             cube.close()
         if ipc_sock is not None:
