@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Claude Code hook forwarder for SD2 AI Usage cube (SPEC-7 / C3).
 
 Reads a Claude Code hook JSON event from stdin and sends a compact alert JSON
@@ -19,11 +17,15 @@ import re
 import socket
 import sys
 import time
+from contextlib import suppress
 
 CACHE_DIR = os.path.expanduser("~/Library/Caches/sd2-ai-usage")
 SOCKET_PATH = os.environ.get("SD2_BRIDGE_SOCKET") or os.path.join(CACHE_DIR, "bridge.sock")
 SESSIONS_PATH = os.environ.get("SD2_SESSIONS_FILE") or os.path.join(CACHE_DIR, "claude_sessions.json")
-DONE_MIN_SECONDS = float(os.environ.get("SD2_DONE_MIN_SEC", "30"))
+try:
+    DONE_MIN_SECONDS = float(os.environ.get("SD2_DONE_MIN_SEC", "30"))
+except ValueError:
+    DONE_MIN_SECONDS = 30.0
 SOCKET_TIMEOUT = 0.3
 
 
@@ -57,7 +59,7 @@ def _save_sessions(path, sessions, now=None):
         ref = time.time() if now is None else float(now)
         cutoff = ref - 86400
         pruned = {k: v for k, v in sessions.items() if isinstance(v, (int, float)) and v >= cutoff}
-        tmp = path + ".tmp.%d" % os.getpid()
+        tmp = f"{path}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(pruned, f)
         os.replace(tmp, path)
@@ -152,14 +154,13 @@ def send_to_bridge(msg, socket_path=SOCKET_PATH, timeout=SOCKET_TIMEOUT):
 
 
 def main():
-    try:
+    # A failed notification must never interrupt the caller.
+    with suppress(Exception):
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         msg = map_hook_event(payload)
         if msg:
             send_to_bridge(msg)
-    except Exception:
-        pass
     return 0
 
 

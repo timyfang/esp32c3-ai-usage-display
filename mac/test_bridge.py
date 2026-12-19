@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Unit tests for SD2 AI Usage Mac bridge (standard library only)."""
 
 import os
@@ -18,6 +16,13 @@ import ai_usage_bridge as bridge
 
 
 class TestSpec1UsbRecovery(unittest.TestCase):
+    def test_closed_port_fails_as_disconnected(self):
+        cube = bridge.Cube("/mock")
+        with self.assertRaises(OSError):
+            cube.send({"type": "ping"})
+        with self.assertRaises(OSError):
+            cube.read_messages(0)
+
     def test_extract_espressif_ports_filters_by_vid_pid(self):
         tree = [
             {
@@ -44,11 +49,15 @@ class TestSpec1UsbRecovery(unittest.TestCase):
     def test_pulse_normal_reset_sequence_never_enters_bootloader(self):
         calls = []
 
-        def fake_ioctl(fd, req, arg=0, mutate=False):
+        def fake_ioctl(fd, req, arg=None, mutate=False):
             if req == termios.TIOCMGET:
+                if not isinstance(arg, bytearray):
+                    self.fail("TIOCMGET requires a mutable byte buffer")
                 arg[:] = struct.pack("I", termios.TIOCM_DTR)
                 return 0
             if req == termios.TIOCMSET:
+                if not isinstance(arg, bytes):
+                    self.fail("TIOCMSET requires packed modem flags")
                 bits = struct.unpack("I", arg)[0]
                 calls.append(bits)
                 return 0
@@ -290,7 +299,7 @@ class TestSpec7ClaudeHooksAndIpc(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, os.path.join(HERE, "claude_hook.py")],
             input='{"hook_event_name":"PermissionRequest","tool_name":"Bash"}',
-            text=True, capture_output=True, env=env, timeout=2,
+            text=True, capture_output=True, env=env, timeout=2, check=False,
         )
         elapsed = _t.time() - t0
         self.assertEqual(proc.returncode, 0)
@@ -337,7 +346,7 @@ class TestSpec8V2StylesAndFourRows(unittest.TestCase):
 
         provs = bridge.demo_providers()
         self.assertEqual(len(provs), 4)
-        agy = [p for p in provs if p["name"] == "Antigravity"][0]
+        agy = next(p for p in provs if p["name"] == "Antigravity")
         self.assertEqual(len(agy["rows"]), 4)
         frame = bridge.build_frame(provs, 10)
         self.assertEqual(len(frame["providers"]), 4)

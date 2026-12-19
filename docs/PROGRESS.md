@@ -26,6 +26,8 @@
 
 ## 已驗證
 
+- [x] **SPEC-1/2/7/8 靜態檢查及工具**。修正序列埠已關閉時傳遞空值、Pace 欄位不確定型別、字型邊界型別及原有 Python lint。保留測試斷言並加強 USB 緩衝型別驗證。Ruff 與 ty（Python 3.9 目標）通過，Python 3.9.6、3.15.2 各 19 項通過，5 個韌體模擬及 PlatformIO 通過。重產字型 8 個標頭逐位元組相同。
+
 - [x] **SPEC-1/6 斷訊恢復與關屏邏輯**。先用 `sh firmware/tests/native/run.sh` 重現舊版在普通斷訊 180 秒及 USB Reset 45 秒時重啟。移除無條件逾時重啟，改為 USB 重連或 Reset 後 60 秒無有效封包才復原，並清除殘留收發狀態。5 項主機模擬通過，含 300 秒關屏、心跳喚醒、30 分鐘模擬運轉、鎖屏與夜間 95% 用量保持熄燈、NVS 寫入為零。Clang C++17 型別及警告檢查、PlatformIO 建置、兩版 Python 的 18 項既有測試通過。實際 USB 與背光仍待實機驗證。
 - [x] **資料和字型**。這輪 CodexBar 實查 Claude、ChatGPT、Antigravity、Copilot 分別傳回 2、2、4、1 列，約 18.8 秒，完整封包 1,300 bytes。用現有字型與 Pillow 重新產生的七套字型檔均與版本庫相同。
 

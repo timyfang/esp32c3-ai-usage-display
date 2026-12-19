@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 SD2 AI Usage bridge (macOS)
 
@@ -50,7 +49,7 @@ HARD_RESET_COOLDOWN_SECONDS = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 LAUNCH_LABEL = "com.sd2.ai-usage-bridge"
-PLIST_PATH = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCH_LABEL)
+PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCH_LABEL}.plist")
 DEFAULT_LOG_PATH = os.path.expanduser("~/Library/Logs/sd2-ai-usage.log")
 CACHE_DIR = os.path.expanduser("~/Library/Caches/sd2-ai-usage")
 IPC_SOCKET_PATH = os.path.join(CACHE_DIR, "bridge.sock")
@@ -168,8 +167,8 @@ def rotate_log_if_needed(path=None, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUP_
 
     try:
         for i in range(backups, 0, -1):
-            src = "%s.%d" % (target, i - 1) if i > 1 else target
-            dst = "%s.%d" % (target, i)
+            src = f"{target}.{i - 1}" if i > 1 else target
+            dst = f"{target}.{i}"
             if i == 1:
                 if stdout_same:
                     sys.stdout.flush()
@@ -192,7 +191,7 @@ def log(msg):
     if now - _LAST_ROTATE_CHECK >= 30.0:
         _LAST_ROTATE_CHECK = now
         rotate_log_if_needed()
-    print("%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+    print("{}  {}".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
 def ascii_only(s, limit):
@@ -246,7 +245,7 @@ def load_config():
             if isinstance(user, dict):
                 cfg.update(user)
         except (OSError, ValueError) as e:
-            log("無法讀取設定檔 %s：%s（改用預設值）" % (CONFIG_PATH, e))
+            log(f"無法讀取設定檔 {CONFIG_PATH}：{e}（改用預設值）")
     if not isinstance(cfg.get("display"), dict):
         cfg["display"] = {}
     return cfg
@@ -299,11 +298,11 @@ def compute_linear_pace(pct, reset_epoch, window_min, now_epoch=None):
     if elapsed_sec < max(60, int(total_sec * 0.05)):
         return None  # too early in the window for a meaningful rate projection
     expected_pct = (elapsed_sec / float(total_sec)) * 100.0
-    delta = max(-100, min(100, int(round(pct - expected_pct))))
+    delta = max(-100, min(100, round(pct - expected_pct)))
     if pct >= 100.0:
         return {"pd": delta, "pr": True, "pe": 0}
     rate = pct / float(elapsed_sec)
-    eta = int(round((100.0 - pct) / rate))
+    eta = round((100.0 - pct) / rate)
     runout = eta < rem_sec
     return {"pd": delta, "pr": runout, "pe": eta if runout else 0}
 
@@ -315,13 +314,13 @@ def parse_codexbar_pace(pace_obj):
     if "deltaPercent" not in pace_obj and "willLastToReset" not in pace_obj:
         return None
     try:
-        delta = max(-100, min(100, int(round(float(pace_obj.get("deltaPercent") or 0)))))
+        delta = max(-100, min(100, round(float(pace_obj.get("deltaPercent") or 0))))
     except (TypeError, ValueError):
         delta = 0
     will_last = pace_obj.get("willLastToReset")
     runout = (will_last is False)
     try:
-        eta = max(0, int(round(float(pace_obj.get("etaSeconds") or 0))))
+        eta = max(0, round(float(pace_obj.get("etaSeconds") or 0)))
     except (TypeError, ValueError):
         eta = 0
     return {"pd": delta, "pr": runout, "pe": eta if runout else 0}
@@ -399,7 +398,7 @@ def translate_error(pid, raw_error, diagnostic=""):
     return clean_text(raw, 120), MSG["hint_default"]
 
 
-class ProviderCache(object):
+class ProviderCache:
     """Keeps last-known good data per provider and degrades gracefully during brief failures (A2)."""
 
     def __init__(self, grace_polls=3):
@@ -423,8 +422,7 @@ class ProviderCache(object):
             cached["stale"] = True
             cached["error"] = ""
             cached["hint"] = ""
-            log("  %-11s 暫時失敗（%d/%d），保留舊資料並變暗：%s" % (
-                pid, fails, self.grace_polls, entry["error"]))
+            log(f"  {pid:<11} 暫時失敗（{fails}/{self.grace_polls}），保留舊資料並變暗：{entry['error']}")
             return cached
 
         out = json.loads(json.dumps(entry))
@@ -439,8 +437,7 @@ def fetch_provider(codexbar, pid):
     try:
         proc = subprocess.run(
             [codexbar, "usage", "--provider", pid, "--json"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=CODEXBAR_TIMEOUT, check=False,
+            capture_output=True, timeout=CODEXBAR_TIMEOUT, check=False,
         )
     except subprocess.TimeoutExpired:
         entry["error"], entry["hint"] = translate_error(pid, MSG["timeout"])
@@ -478,7 +475,9 @@ def fetch_provider(codexbar, pid):
         return entry
 
     usage = item.get("usage") or {}
-    pace_map = item.get("pace") if isinstance(item.get("pace"), dict) else {}
+    pace_map = item.get("pace")
+    if not isinstance(pace_map, dict):
+        pace_map = {}
     rows = []
     windows = [x for x in usage.get("extraRateWindows") or [] if isinstance(x, dict)]
     # CodexBar's offline fallback reports 0 % with "usageKnown": false: not a real reading.
@@ -498,7 +497,7 @@ def fetch_provider(codexbar, pid):
         raw = MSG["no_live"] if len(extra) < len(windows) else MSG["no_limits"]
         entry["error"], entry["hint"] = translate_error(pid, raw, diag)
         if diag:
-            log("  %-11s CodexBar：%s" % (pid, diag))
+            log(f"  {pid:<11} CodexBar：{diag}")
         return entry
     entry["rows"] = rows[:4]
     entry["updated"] = parse_iso(usage.get("updatedAt")) or int(time.time())
@@ -511,10 +510,10 @@ def fetch_all(codexbar, providers, cache=None):
         t0 = time.time()
         e = fetch_provider(codexbar, pid)
         if e["error"]:
-            log("  %-11s 錯誤：%s（%s）" % (pid, e["error"], e.get("hint") or ""))
+            log(f"  {pid:<11} 錯誤：{e['error']}（{e.get('hint') or ''}）")
         else:
-            summary = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
-            log("  %-11s %s  (%.1fs)" % (pid, summary, time.time() - t0))
+            summary = ", ".join("{} {:.0f}%".format(r["label"], r["pct"]) for r in e["rows"])
+            log(f"  {pid:<11} {summary}  ({time.time() - t0:.1f}s)")
         if cache is not None:
             e = cache.apply(pid, e)
         result.append(e)
@@ -659,7 +658,7 @@ def open_ipc_socket(socket_path=IPC_SOCKET_PATH):
         srv.setblocking(False)
         return srv
     except OSError as e:
-        log("無法建立本地事件通道 %s：%s（不影響用量更新）" % (socket_path, e))
+        log(f"無法建立本地事件通道 {socket_path}：{e}（不影響用量更新）")
         return None
 
 
@@ -702,7 +701,7 @@ def drain_ipc_messages(srv):
 
 def _build_claude_hook_command(hook_script=CLAUDE_HOOK_SCRIPT):
     py = shutil.which("python3") or sys.executable or "/usr/bin/python3"
-    return "%s %s" % (py, hook_script)
+    return f"{py} {hook_script}"
 
 
 def _is_sd2_hook_entry(entry):
@@ -751,7 +750,7 @@ def cmd_claude_hooks(action, settings_path=CLAUDE_SETTINGS_PATH):
         try:
             before_obj = json.loads(before_text) if before_text.strip() else {}
         except ValueError as e:
-            print("無法解析 %s：%s" % (settings_path, e))
+            print(f"無法解析 {settings_path}：{e}")
             return 1
     else:
         before_text = "{}\n"
@@ -776,14 +775,14 @@ def cmd_claude_hooks(action, settings_path=CLAUDE_SETTINGS_PATH):
 
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
     if os.path.exists(settings_path):
-        backup = "%s.sd2-backup-%s" % (settings_path, time.strftime("%Y%m%d-%H%M%S"))
+        backup = "{}.sd2-backup-{}".format(settings_path, time.strftime("%Y%m%d-%H%M%S"))
         shutil.copy2(settings_path, backup)
-        print("已備份原設定檔至：%s" % backup)
+        print(f"已備份原設定檔至：{backup}")
     tmp = settings_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(after_text)
     os.replace(tmp, settings_path)
-    print("已%s Claude Code hooks：%s" % ("移除" if remove else "安裝", settings_path))
+    print("已{} Claude Code hooks：{}".format("移除" if remove else "安裝", settings_path))
     return 0
 
 
@@ -812,7 +811,7 @@ def cmd_send_alert(cfg, kind, detail, ttl):
             sock.settimeout(1.0)
             sock.connect(IPC_SOCKET_PATH)
             sock.sendall((json.dumps(msg, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii"))
-            print("已透過背景程式送出提醒：%s" % json.dumps(msg, ensure_ascii=False))
+            print(f"已透過背景程式送出提醒：{json.dumps(msg, ensure_ascii=False)}")
             return 0
         except OSError:
             pass
@@ -842,7 +841,7 @@ class PortBusy(Exception):
     pass
 
 
-class Cube(object):
+class Cube:
     def __init__(self, path):
         self.path = path
         self.fd = None
@@ -879,14 +878,19 @@ class Cube(object):
         self.fd = None
 
     def send(self, obj):
+        fd = self.fd
+        if fd is None:
+            raise OSError(errno.EBADF, "serial port closed")
         data = (json.dumps(obj, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
         deadline = time.time() + 5
         while data:
-            _, w, _ = select.select([], [self.fd], [], max(0.0, deadline - time.time()))
+            _, w, _ = select.select([], [fd], [], max(0.0, deadline - time.time()))
             if not w:
                 raise OSError(errno.ETIMEDOUT, "write timeout")
             try:
-                n = os.write(self.fd, data)
+                n = os.write(fd, data)
+                if not n:
+                    raise OSError(errno.EIO, "serial write returned zero")
             except OSError as e:
                 if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     continue
@@ -895,14 +899,19 @@ class Cube(object):
 
     def read_messages(self, timeout):
         """Returns parsed JSON objects received within `timeout` seconds."""
+        fd = self.fd
+        if fd is None:
+            raise OSError(errno.EBADF, "serial port closed")
         msgs = []
         deadline = time.time() + timeout
         while True:
             remaining = deadline - time.time()
-            r, _, _ = select.select([self.fd], [], [], max(0.0, remaining))
+            r, _, _ = select.select([fd], [], [], max(0.0, remaining))
             if r:
                 try:
-                    chunk = os.read(self.fd, 4096)
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        raise OSError(errno.EIO, "serial port disconnected")
                 except OSError as e:
                     if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                         chunk = b""
@@ -1013,7 +1022,7 @@ def try_recover_unresponsive_cube(port_setting):
         return False
     recovered = False
     for p in targets:
-        log("偵測到方塊無回應，嘗試透過 USB 重置 %s…" % p)
+        log(f"偵測到方塊無回應，嘗試透過 USB 重置 {p}…")
         if pulse_normal_reset(p):
             recovered = True
     if recovered:
@@ -1037,7 +1046,7 @@ def connect(port_setting, quiet=False):
             continue
         except OSError as e:
             if not quiet:
-                log("無法開啟 %s：%s" % (p, e))
+                log(f"無法開啟 {p}：{e}")
             continue
         try:
             time.sleep(0.2)
@@ -1060,7 +1069,7 @@ def explain_connect_failure(reason, port_setting):
         print("  - 確認 USB 線是「資料線」而不是只能充電的線")
         print("  - 拔掉再插上，然後執行：ls /dev/cu.usbmodem*")
         if port_setting and port_setting != "auto":
-            print("  - 設定檔指定的序列埠 %s 不存在，可把 config.json 的 port 改回 \"auto\"" % port_setting)
+            print(f"  - 設定檔指定的序列埠 {port_setting} 不存在，可把 config.json 的 port 改回 \"auto\"")
     elif reason == "busy":
         print("方塊正被另一個程式使用（多半是背景常駐程式）。")
         print("  先暫停背景程式：python3 ai_usage_bridge.py --agent-stop")
@@ -1073,49 +1082,47 @@ def explain_connect_failure(reason, port_setting):
 
 def cmd_check(cfg):
     ok = True
-    print("SD2 AI Usage 檢查工具 v%s" % VERSION)
-    print("Python %s  (%s)" % (sys.version.split()[0], sys.executable))
-    print("設定檔：%s" % CONFIG_PATH)
-    print("顯示的服務：%s" % ", ".join(cfg["providers"]))
-    print("")
+    print(f"SD2 AI Usage 檢查工具 v{VERSION}")
+    print(f"Python {sys.version.split()[0]}  ({sys.executable})")
+    print(f"設定檔：{CONFIG_PATH}")
+    print("顯示的服務：{}".format(", ".join(cfg["providers"])))
+    print()
 
     cb = find_codexbar()
     if not cb:
         ok = False
         print("[X] 找不到 CodexBar CLI。請安裝：brew install --cask steipete/tap/codexbar")
     else:
-        print("[OK] CodexBar CLI：%s" % cb)
+        print(f"[OK] CodexBar CLI：{cb}")
         for pid in cfg["providers"]:
             e = fetch_provider(cb, pid)
             if e["error"]:
                 ok = False
-                hint_s = ("（%s）" % e["hint"]) if e.get("hint") else ""
-                print("[X] %-11s %s%s" % (pid, e["error"], hint_s))
+                hint_s = ("（{}）".format(e["hint"])) if e.get("hint") else ""
+                print(f"[X] {pid:<11} {e['error']}{hint_s}")
             else:
-                rows = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
-                print("[OK] %-11s %s" % (pid, rows))
-    print("")
+                rows = ", ".join("{} {:.0f}%".format(r["label"], r["pct"]) for r in e["rows"])
+                print(f"[OK] {pid:<11} {rows}")
+    print()
 
     ports = candidate_ports(cfg.get("port"))
     print("USB 序列埠：%s" % (", ".join(ports) if ports else "（沒有）"))
     cube, info = connect(cfg.get("port"), quiet=True)
     if cube:
         c = info.get("config", {})
-        print("[OK] 方塊已連線：%s  韌體 %s  可用記憶體 %s bytes" %
-              (cube.path, info.get("fw"), info.get("heap")))
-        print("     顯示設定：%s" % json.dumps(c))
+        print("[OK] 方塊已連線：{}  韌體 {}  可用記憶體 {} bytes".format(cube.path, info.get("fw"), info.get("heap")))
+        print(f"     顯示設定：{json.dumps(c)}")
         if "style" in c:
-            print("     介面風格：%s  警示門檻：%s%% / %s%%  深睡關屏：%ss" %
-                  (c.get("style"), c.get("warn_pct"), c.get("crit_pct"), c.get("idle_off_sec")))
+            print("     介面風格：{}  警示門檻：{}% / {}%  深睡關屏：{}s".format(c.get("style"), c.get("warn_pct"), c.get("crit_pct"), c.get("idle_off_sec")))
         if "night_start" in c:
-            print("     夜間關螢幕：%s%s" % (night_text(c),
+            print("     夜間關螢幕：{}{}".format(night_text(c),
                                        "（現在是關螢幕時段）" if info.get("screen_off") else ""))
         cube.close()
     else:
         ok = False
         print("[X] 方塊沒有連線")
         explain_connect_failure(info, cfg.get("port"))
-    print("")
+    print()
     print("結果：%s" % ("全部正常" if ok else "有項目需要處理（看上面的 [X]）"))
     return 0 if ok else 1
 
@@ -1123,9 +1130,9 @@ def cmd_check(cfg):
 def cmd_display(cfg, changes):
     cfg["display"].update(changes)
     save_config(cfg)
-    print("已存入設定：%s" % json.dumps(cfg["display"]))
+    print("已存入設定：{}".format(json.dumps(cfg["display"])))
     if "night_start" in changes:
-        print("夜間關螢幕：%s" % night_text(cfg["display"]))
+        print("夜間關螢幕：{}".format(night_text(cfg["display"])))
     cube, info = connect(cfg.get("port"), quiet=True)
     if cube:
         try:
@@ -1133,10 +1140,10 @@ def cmd_display(cfg, changes):
             cube.send(msg)
             reply = cube.wait_for("config", 3.0)
             got = (reply or {}).get("config")
-            print("方塊已套用：%s" % json.dumps(got if got else "（沒有回覆）"))
+            print("方塊已套用：{}".format(json.dumps(got if got else "（沒有回覆）")))
             if "night_start" in changes and got and "night_start" not in got:
-                print("注意：方塊的韌體 %s 還不支援夜間關螢幕，請先燒錄 1.2.0 以上的版本"
-                      "（bash firmware/flash.sh）。設定已存好，燒完會自動套用。" % info.get("fw"))
+                print("注意：方塊的韌體 {} 還不支援夜間關螢幕，請先燒錄 1.2.0 以上的版本"
+                      "（bash firmware/flash.sh）。設定已存好，燒完會自動套用。".format(info.get("fw")))
         finally:
             cube.close()
         return 0
@@ -1202,7 +1209,7 @@ def grab_screen(cube, timeout=15.0):
             if msg.get("type") == "snap":
                 header = msg
             elif msg.get("type") == "error":
-                raise RuntimeError("方塊回報錯誤：%s" % msg.get("message"))
+                raise RuntimeError("方塊回報錯誤：{}".format(msg.get("message")))
     if header is None:
         raise RuntimeError("方塊沒有回應截圖指令（需要韌體 1.1.0 以上）")
     need = int(header["bytes"])
@@ -1226,7 +1233,7 @@ def grab_screen(cube, timeout=15.0):
             cube.send({"type": "hello"})
             last_progress = time.time()
     if len(data) < need:
-        raise RuntimeError("截圖資料不完整（%d / %d bytes）" % (len(data), need))
+        raise RuntimeError(f"截圖資料不完整（{len(data)} / {need} bytes）")
     cube.buf = data[need:]
     return int(header["w"]), int(header["h"]), data[:need]
 
@@ -1259,7 +1266,7 @@ def write_png(path, w, h, rgb565, swap_rb=False, scale=2):
 
 
 def agent_running():
-    r = launchctl("print", "gui/%d/%s" % (os.getuid(), LAUNCH_LABEL))
+    r = launchctl("print", f"gui/{os.getuid()}/{LAUNCH_LABEL}")
     return r.returncode == 0
 
 
@@ -1300,27 +1307,27 @@ def cmd_screenshot(cfg, path, all_pages, demo, scale):
                 cube.wait_for("ack", 3.0)
                 time.sleep(0.3)
                 w, h, data = grab_screen(cube)
-                out = "%s-%d%s" % (stem, i, ext or ".png")
+                out = f"{stem}-{i}{ext or '.png'}"
                 write_png(out, w, h, data, swap_rb, scale)
                 saved.append(out)
             # Put the full rotation back (the background program does this too).
             cube.send(build_frame(providers, cfg["rotate_seconds"]))
             cube.wait_for("ack", 3.0)
     except (RuntimeError, OSError) as e:
-        print("截圖失敗：%s" % e)
+        print(f"截圖失敗：{e}")
         return 1
     finally:
         cube.close()
         if paused:
             cmd_agent("start")
     for f in saved:
-        print("已存檔：%s" % os.path.abspath(f))
+        print(f"已存檔：{os.path.abspath(f)}")
     return 0
 
 
 def cmd_run(cfg, demo):
     rotate_log_if_needed()
-    log("SD2 AI Usage bridge v%s 啟動（%s）" % (VERSION, "示範資料" if demo else
+    log("SD2 AI Usage bridge v{} 啟動（{}）".format(VERSION, "示範資料" if demo else
                                               "服務：" + ", ".join(cfg["providers"])))
     cube = None
     providers = None
@@ -1364,7 +1371,7 @@ def cmd_run(cfg, demo):
                     last_scan = now
                     cube, info = connect(cfg.get("port"), quiet=True)
                     if cube:
-                        log("已連線到方塊 %s（韌體 %s）" % (cube.path, info.get("fw")))
+                        log("已連線到方塊 {}（韌體 {}）".format(cube.path, info.get("fw")))
                         last_reason = None
                         no_reply_streak = 0
                         sent_display = None
@@ -1392,7 +1399,7 @@ def cmd_run(cfg, demo):
                     if cfg["display"] and cfg["display"] != sent_display:
                         cube.send(dict({"type": "config"}, **cfg["display"]))
                         sent_display = dict(cfg["display"])
-                        log("已套用顯示設定 %s" % json.dumps(sent_display))
+                        log(f"已套用顯示設定 {json.dumps(sent_display)}")
 
                     # SPEC-6 (E1): mirror Mac lock / display sleep state via RAM-only screen message.
                     if cfg.get("sleep_with_mac", True) and now - last_lock_check >= LOCK_CHECK_SECONDS:
@@ -1404,7 +1411,7 @@ def cmd_run(cfg, demo):
                     if mac_sleeping != sent_screen_off:
                         cube.send({"type": "screen", "off": mac_sleeping})
                         sent_screen_off = mac_sleeping
-                        log("Mac %s，方塊螢幕%s" % (
+                        log("Mac {}，方塊螢幕{}".format(
                             "已鎖定／螢幕關閉" if mac_sleeping else "已喚醒",
                             "關閉" if mac_sleeping else "開啟",
                         ))
@@ -1450,10 +1457,10 @@ def cmd_run(cfg, demo):
 
                     for msg in cube.read_messages(0.0):
                         if msg.get("type") == "error":
-                            log("方塊回報錯誤：%s" % msg.get("message"))
+                            log("方塊回報錯誤：{}".format(msg.get("message")))
             except OSError as e:
                 if cube is not None:
-                    log("與方塊的連線中斷（%s），等待重新連線…" % e)
+                    log(f"與方塊的連線中斷（{e}），等待重新連線…")
                     cube.close()
                     cube = None
             if ipc_sock is not None:
@@ -1479,15 +1486,15 @@ def cmd_run(cfg, demo):
 
 
 def launchctl(*args):
-    return subprocess.run(["launchctl"] + list(args), stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, check=False)
+    return subprocess.run(["launchctl"] + list(args), capture_output=True,
+                          check=False)
 
 
 def cmd_agent(action):
     if not os.path.exists(PLIST_PATH):
-        print("背景程式尚未安裝（找不到 %s）。請先執行 install.sh。" % PLIST_PATH)
+        print(f"背景程式尚未安裝（找不到 {PLIST_PATH}）。請先執行 install.sh。")
         return 1
-    domain = "gui/%d" % os.getuid()
+    domain = f"gui/{os.getuid()}"
     if action == "stop":
         launchctl("bootout", domain, PLIST_PATH)
         print("背景程式已暫停。")
@@ -1495,7 +1502,7 @@ def cmd_agent(action):
         launchctl("bootout", domain, PLIST_PATH)
         r = launchctl("bootstrap", domain, PLIST_PATH)
         if r.returncode != 0:
-            print("啟動失敗：%s" % r.stderr.decode("utf-8", "replace").strip())
+            print("啟動失敗：{}".format(r.stderr.decode("utf-8", "replace").strip()))
             return 1
         print("背景程式已啟動。")
     return 0
@@ -1525,7 +1532,7 @@ def night_text(conf):
     s, e = int(conf.get("night_start") or 0), int(conf.get("night_end") or 0)
     if s == e:
         return "關閉"
-    return "每天 %02d:%02d 關螢幕，%02d:%02d 開啟" % (s // 60, s % 60, e // 60, e % 60)
+    return f"每天 {s // 60:02d}:{s % 60:02d} 關螢幕，{e // 60:02d}:{e % 60:02d} 開啟"
 
 
 def on_off(v):
@@ -1626,7 +1633,7 @@ def main():
         plist = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
         bad = [p for p in plist if p not in PROVIDERS]
         if bad or not plist:
-            print("不認得的服務：%s。可用：%s" % (", ".join(bad) or "(空白)", ", ".join(PROVIDERS)))
+            print("不認得的服務：{}。可用：{}".format(", ".join(bad) or "(空白)", ", ".join(PROVIDERS)))
             return 2
         cfg["providers"] = plist
     if args.rotate_seconds is not None:
@@ -1639,7 +1646,7 @@ def main():
         cfg["port"] = args.port
     if args.save:
         save_config(cfg)
-        print("已存入 %s：%s" % (CONFIG_PATH, json.dumps(
+        print("已存入 {}：{}".format(CONFIG_PATH, json.dumps(
             {k: cfg[k] for k in ("providers", "rotate_seconds", "poll_seconds", "sleep_with_mac", "port")},
             ensure_ascii=False)))
         return 0
@@ -1679,7 +1686,7 @@ def main():
     try:
         cmd_run(cfg, args.demo)
     except KeyboardInterrupt:
-        print("")
+        print()
         log("已停止")
     return 0
 

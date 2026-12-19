@@ -12,7 +12,9 @@
 # applied.
 import os
 
-Import("env")  # noqa: F821  (provided by PlatformIO)
+# SCons injects Import into the script namespace and exports env on request.
+globals()["Import"]("env")
+env = globals()["env"]
 
 MARK = "SD2 patch"
 OLD = (
@@ -28,7 +30,7 @@ NEW = (
     "  #define REG_SPI_BASE(i) DR_REG_SPI2_BASE"
 )
 
-libdeps = env.subst("$PROJECT_LIBDEPS_DIR/$PIOENV")  # noqa: F821
+libdeps = env.subst("$PROJECT_LIBDEPS_DIR/$PIOENV")
 header = os.path.join(libdeps, "TFT_eSPI", "Processors", "TFT_eSPI_ESP32_C3.h")
 
 if not os.path.isfile(header):
@@ -41,6 +43,6 @@ else:
     elif OLD in text:
         with open(header, "w", encoding="utf-8") as f:
             f.write(text.replace(OLD, NEW))
-        print("[patch_tft_espi] patched %s" % header)
+        print(f"[patch_tft_espi] patched {header}")
     else:
-        print("[patch_tft_espi] WARNING: unexpected TFT_eSPI version, patch not applied: %s" % header)
+        print(f"[patch_tft_espi] WARNING: unexpected TFT_eSPI version, patch not applied: {header}")
