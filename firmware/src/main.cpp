@@ -42,8 +42,7 @@ static bool screenOff = false;  // inside the configured night hours
 // USB recovery & RTC clock preservation across software reset (SPEC-1)
 // ---------------------------------------------------------------------------
 static const uint32_t RTC_MAGIC = 0x53443256UL;  // "SD2V"
-static const uint32_t USB_RESET_GRACE_MS = 45000UL;
-static const uint32_t USB_STALE_RECOVER_MS = 180000UL;
+static const uint32_t USB_RESET_GRACE_MS = 60000UL;
 static const uint32_t USB_RECOVER_COOLDOWN_SEC = 180UL;
 
 struct RtcSavedState {
@@ -61,7 +60,6 @@ static volatile bool g_usbBusReset = false;
 static bool g_wasPlugged = false;
 static bool g_usbResetPending = false;
 static uint32_t g_usbActiveSinceMs = 0;
-static uint32_t g_lastValidRxMs = 0;
 static bool g_recentlyRecovered = false;
 static uint32_t g_bootMs = 0;
 
@@ -230,7 +228,6 @@ static void handleCompleteLine(const char* line, size_t len) {
   const uint32_t nowMs = millis();
   MsgType t = handleLine(line, len, st, cfg, nowMs, cfgChanged);
   if (t != MsgType::Invalid) {
-    g_lastValidRxMs = nowMs;
     g_usbResetPending = false;
     g_usbBusReset = false;
   }
@@ -375,7 +372,6 @@ void setup() {
   Serial.onEvent(ARDUINO_HW_CDC_BUS_RESET_EVENT, onUsbEvent);
   g_wasPlugged = HWCDC::isPlugged();
   g_usbActiveSinceMs = millis();
-  g_lastValidRxMs = 0;
 
   tft.init();
   tft.setRotation(cfg.rotation);
@@ -398,21 +394,20 @@ void setup() {
 }
 
 void loop() {
-  pollSerial();
-
-  const uint32_t nowMs = millis();
   const bool plugged = HWCDC::isPlugged();
-  if (g_usbBusReset) {
+  if (g_usbBusReset || (plugged && !g_wasPlugged)) {
     g_usbBusReset = false;
     g_usbResetPending = true;
-    g_usbActiveSinceMs = nowMs;
-  }
-  if (plugged && !g_wasPlugged) {
-    // Host USB re-appeared (e.g. Mac rebooted or woke from sleep).
-    g_usbResetPending = true;
-    g_usbActiveSinceMs = nowMs;
+    g_usbActiveSinceMs = millis();
+    Serial.flush();  // HWCDC drops queued TX bytes when disconnected.
+    // A fragment from the old connection cannot be part of a new frame.
+    lineLen = 0;
+    discarding = false;
   }
   g_wasPlugged = plugged;
+  // A valid frame, even in this same iteration, cancels pending recovery.
+  pollSerial();
+  const uint32_t nowMs = millis();
 
   // Auto-expire Claude Code event alert overlay (SPEC-7 / C3).
   if (st.alert.active && (int32_t)(nowMs - st.alert.expiresAtMs) >= 0) {
@@ -459,7 +454,8 @@ void loop() {
   // SPEC-1: Self-recover if USB bus reset / host re-appeared and no valid
   // frame arrives despite SOF presence. Never fires during night hours or
   // within cooldown so we never cause a boot loop or interrupt flashing.
-  if (plugged && !screenOff) {
+  if (plugged && !screenOff && g_usbResetPending &&
+      nowMs - g_usbActiveSinceMs >= USB_RESET_GRACE_MS) {
     const uint32_t nowEp = stateNowEpoch(st, nowMs);
     bool cooldownOk = !g_recentlyRecovered ||
                       (nowMs - g_bootMs >= USB_RECOVER_COOLDOWN_SEC * 1000UL);
@@ -468,12 +464,7 @@ void loop() {
         cooldownOk = false;
       }
     }
-    const bool busResetStuck = g_usbResetPending &&
-                               (nowMs - g_usbActiveSinceMs >= USB_RESET_GRACE_MS) &&
-                               (g_lastValidRxMs == 0 || g_lastValidRxMs < g_usbActiveSinceMs);
-    const bool linkStuck = st.hasData && (g_lastValidRxMs > 0) &&
-                           (nowMs - g_lastValidRxMs >= USB_STALE_RECOVER_MS);
-    if (cooldownOk && (busResetStuck || linkStuck)) {
+    if (cooldownOk) {
       triggerUsbRecovery(nowMs);
     }
   }

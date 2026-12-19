@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run after pio run -d firmware -e sd2_c3. Optional argument is the firmware directory.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+fw="${1:-$here/../..}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+"${CXX:-c++}" -std=c++17 -Wall -Wextra \
+  -I"$here/stubs" -I"$fw/src" -I"$fw/.pio/libdeps/sd2_c3/ArduinoJson/src" \
+  "$here/power.cpp" "$fw/src/protocol.cpp" -o "$tmp/power"
+
+# Each case starts with a fresh copy of the firmware's static state.
+status=0
+for test in idle bus-reset heartbeat night lock; do
+  "$tmp/power" "$test" || status=1
+done
+exit "$status"
