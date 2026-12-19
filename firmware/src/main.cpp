@@ -6,6 +6,8 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
+#include "esp_system.h"
+#include "soc/usb_serial_jtag_struct.h"
 
 #include "model.h"
 #include "protocol.h"
@@ -34,6 +36,75 @@ static bool discarding = false;
 static bool dirty = true;
 static uint32_t lastDraw = 0;
 static bool screenOff = false;  // inside the configured night hours
+
+// ---------------------------------------------------------------------------
+// USB recovery & RTC clock preservation across software reset (SPEC-1)
+// ---------------------------------------------------------------------------
+static const uint32_t RTC_MAGIC = 0x53443256UL;  // "SD2V"
+static const uint32_t USB_RESET_GRACE_MS = 45000UL;
+static const uint32_t USB_STALE_RECOVER_MS = 180000UL;
+static const uint32_t USB_RECOVER_COOLDOWN_SEC = 180UL;
+
+struct RtcSavedState {
+  uint32_t magic;
+  uint32_t epoch;
+  int32_t tzOffsetMin;
+  uint32_t lastRecoverEpoch;
+  uint32_t recoverCount;
+  uint32_t checksum;
+};
+
+RTC_NOINIT_ATTR static RtcSavedState g_rtc;
+
+static volatile bool g_usbBusReset = false;
+static bool g_wasPlugged = false;
+static bool g_usbResetPending = false;
+static uint32_t g_usbActiveSinceMs = 0;
+static uint32_t g_lastValidRxMs = 0;
+static bool g_recentlyRecovered = false;
+static uint32_t g_bootMs = 0;
+
+static uint32_t rtcChecksum(const RtcSavedState& r) {
+  return r.magic ^ r.epoch ^ (uint32_t)r.tzOffsetMin ^ r.lastRecoverEpoch ^ r.recoverCount ^ 0xA5A55A5AUL;
+}
+
+static bool rtcValid() {
+  return g_rtc.magic == RTC_MAGIC && g_rtc.checksum == rtcChecksum(g_rtc);
+}
+
+static void rtcSave(uint32_t nowEpoch, int32_t tzMin, uint32_t lastRecEpoch, uint32_t recCount) {
+  g_rtc.magic = RTC_MAGIC;
+  g_rtc.epoch = nowEpoch;
+  g_rtc.tzOffsetMin = tzMin;
+  g_rtc.lastRecoverEpoch = lastRecEpoch;
+  g_rtc.recoverCount = recCount;
+  g_rtc.checksum = rtcChecksum(g_rtc);
+}
+
+static void onUsbEvent(void*, esp_event_base_t, int32_t eventId, void*) {
+  if (eventId == ARDUINO_HW_CDC_BUS_RESET_EVENT) {
+    g_usbBusReset = true;
+  }
+}
+
+static void triggerUsbRecovery(uint32_t nowMs) {
+  uint32_t nowEp = stateNowEpoch(st, nowMs);
+  uint32_t recCount = rtcValid() ? (g_rtc.recoverCount + 1) : 1;
+  // Add ~2s for reboot time so preserved clock stays accurate across restart.
+  rtcSave(nowEp > 0 ? nowEp + 2 : 0, st.tzOffsetMin, nowEp, recCount);
+
+  // Drop USB D+ pullup cleanly via USB_SERIAL_JTAG register (without corrupting
+  // GPIO18/19 mux like HWCDC::deinit()) so the host sees a physical replug.
+  USB_SERIAL_JTAG.conf0.pad_pull_override = 1;
+  USB_SERIAL_JTAG.conf0.dp_pullup = 0;
+  USB_SERIAL_JTAG.conf0.dp_pulldown = 1;
+  delay(250);
+  USB_SERIAL_JTAG.conf0.dp_pulldown = 0;
+  USB_SERIAL_JTAG.conf0.dp_pullup = 1;
+  USB_SERIAL_JTAG.conf0.pad_pull_override = 0;
+  delay(20);
+  ESP.restart();
+}
 
 static void render(uint32_t nowMs);
 
@@ -96,10 +167,11 @@ static void printConfigJson() {
 }
 
 static void replyHello() {
+  uint32_t recCount = rtcValid() ? g_rtc.recoverCount : 0;
   Serial.printf("{\"type\":\"hello\",\"fw\":\"%s\",\"board\":\"%s\",\"w\":240,\"h\":240,"
-                "\"heap\":%u,\"sprite\":%s,\"screen_off\":%s,\"config\":",
+                "\"heap\":%u,\"sprite\":%s,\"screen_off\":%s,\"usb_recoveries\":%u,\"config\":",
                 FW_VERSION, BOARD_ID, (unsigned)ESP.getFreeHeap(), sprOk ? "true" : "false",
-                screenOff ? "true" : "false");
+                screenOff ? "true" : "false", (unsigned)recCount);
   printConfigJson();
   Serial.print("}\n");
 }
@@ -135,12 +207,18 @@ static void sendScreenshot() {
   // host would otherwise hold that packet back until more data arrived.
   Serial.print("\n{\"type\":\"snap_end\"}\n");
   Serial.flush();
-  Serial.setTxTimeoutMs(0);
+  Serial.setTxTimeoutMs(20);
 }
 
 static void handleCompleteLine(const char* line, size_t len) {
   bool cfgChanged = false;
-  MsgType t = handleLine(line, len, st, cfg, millis(), cfgChanged);
+  const uint32_t nowMs = millis();
+  MsgType t = handleLine(line, len, st, cfg, nowMs, cfgChanged);
+  if (t != MsgType::Invalid) {
+    g_lastValidRxMs = nowMs;
+    g_usbResetPending = false;
+    g_usbBusReset = false;
+  }
   switch (t) {
     case MsgType::Usage:
       dirty = true;
@@ -211,9 +289,29 @@ void setup() {
   ledcAttachPin(PIN_BL, BL_CHANNEL);
   backlightWrite(0);
 
+  // Restore clock preserved across software USB-recovery reset so night hours
+  // continue seamlessly without flashing the screen in the middle of the night.
+  if (esp_reset_reason() == ESP_RST_SW && rtcValid()) {
+    if (g_rtc.epoch > 0) {
+      st.syncEpoch = g_rtc.epoch;
+      st.syncMillis = millis();
+      st.tzOffsetMin = g_rtc.tzOffsetMin;
+    }
+    g_recentlyRecovered = (g_rtc.recoverCount > 0);
+  } else {
+    rtcSave(0, 0, 0, 0);
+    g_recentlyRecovered = false;
+  }
+  g_bootMs = millis();
+
   Serial.setRxBufferSize(sizeof(lineBuf));
+  Serial.setTxBufferSize(1024);  // replyHello() is ~260 bytes; 256B default was too tight
   Serial.begin(115200);
-  Serial.setTxTimeoutMs(0);  // never block when no Mac is listening
+  Serial.setTxTimeoutMs(20);     // bounded timeout when connected; 0-cost when unplugged
+  Serial.onEvent(ARDUINO_HW_CDC_BUS_RESET_EVENT, onUsbEvent);
+  g_wasPlugged = HWCDC::isPlugged();
+  g_usbActiveSinceMs = millis();
+  g_lastValidRxMs = 0;
 
   tft.init();
   tft.setRotation(cfg.rotation);
@@ -228,8 +326,10 @@ void setup() {
     sprOk = spr.createSprite(240, 240) != nullptr;
   }
 
-  render(millis());
-  backlightWrite(cfg.brightness);
+  const uint32_t initMs = millis();
+  screenOff = inNightWindow(cfg, stateNowEpoch(st, initMs), st.tzOffsetMin);
+  render(initMs);
+  backlightWrite(screenOff ? 0 : cfg.brightness);
   replyHello();
 }
 
@@ -237,6 +337,19 @@ void loop() {
   pollSerial();
 
   const uint32_t nowMs = millis();
+  const bool plugged = HWCDC::isPlugged();
+  if (g_usbBusReset) {
+    g_usbBusReset = false;
+    g_usbResetPending = true;
+    g_usbActiveSinceMs = nowMs;
+  }
+  if (plugged && !g_wasPlugged) {
+    // Host USB re-appeared (e.g. Mac rebooted or woke from sleep).
+    g_usbResetPending = true;
+    g_usbActiveSinceMs = nowMs;
+  }
+  g_wasPlugged = plugged;
+
   if (st.hasData && st.providerCount > 1 && st.rotateSec > 0 &&
       nowMs - st.lastRotateMillis >= (uint32_t)st.rotateSec * 1000UL) {
     st.active = (uint8_t)((st.active + 1) % st.providerCount);
@@ -251,6 +364,28 @@ void loop() {
     screenOff = night;
     if (!screenOff) render(nowMs);  // fresh frame before the light comes back
     backlightWrite(screenOff ? 0 : cfg.brightness);
+  }
+
+  // SPEC-1: Self-recover if USB bus reset / host re-appeared and no valid
+  // frame arrives despite SOF presence. Never fires during night hours or
+  // within cooldown so we never cause a boot loop or interrupt flashing.
+  if (plugged && !screenOff) {
+    const uint32_t nowEp = stateNowEpoch(st, nowMs);
+    bool cooldownOk = !g_recentlyRecovered ||
+                      (nowMs - g_bootMs >= USB_RECOVER_COOLDOWN_SEC * 1000UL);
+    if (cooldownOk && nowEp > 0 && rtcValid() && g_rtc.lastRecoverEpoch > 0) {
+      if (nowEp >= g_rtc.lastRecoverEpoch && (nowEp - g_rtc.lastRecoverEpoch) < USB_RECOVER_COOLDOWN_SEC) {
+        cooldownOk = false;
+      }
+    }
+    const bool busResetStuck = g_usbResetPending &&
+                               (nowMs - g_usbActiveSinceMs >= USB_RESET_GRACE_MS) &&
+                               (g_lastValidRxMs == 0 || g_lastValidRxMs < g_usbActiveSinceMs);
+    const bool linkStuck = st.hasData && (g_lastValidRxMs > 0) &&
+                           (nowMs - g_lastValidRxMs >= USB_STALE_RECOVER_MS);
+    if (cooldownOk && (busResetStuck || linkStuck)) {
+      triggerUsbRecovery(nowMs);
+    }
   }
 
   if (!screenOff && (dirty || nowMs - lastDraw >= 1000)) render(nowMs);

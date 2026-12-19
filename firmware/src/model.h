@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FW_VERSION "1.3.0"
+#define FW_VERSION "2.0.0"
 #define BOARD_ID   "sd2-c3"
 
 static const uint8_t MAX_PROVIDERS = 6;

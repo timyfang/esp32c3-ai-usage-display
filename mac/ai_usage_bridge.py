@@ -23,9 +23,11 @@ Common commands (run from the folder that holds this file):
 import argparse
 import datetime as dt
 import errno
+import fcntl
 import glob
 import json
 import os
+import plistlib
 import re
 import select
 import shutil
@@ -37,8 +39,11 @@ import time
 import tty
 import zlib
 
-VERSION = "1.2.1"
+VERSION = "2.0.0"
 BOARD_ID = "sd2-c3"
+ESPRESSIF_VID = 0x303A
+ESPRESSIF_USB_JTAG_PID = 0x1001
+HARD_RESET_COOLDOWN_SECONDS = 60
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -356,13 +361,14 @@ class Cube(object):
                 raise PortBusy(self.path)
             raise
         try:
-            import fcntl
             fcntl.ioctl(fd, termios.TIOCEXCL)  # one writer at a time
         except (OSError, AttributeError):
             pass
         tty.setraw(fd)
         attrs = termios.tcgetattr(fd)
         attrs[2] |= termios.CLOCAL | termios.CREAD
+        if hasattr(termios, "HUPCL"):
+            attrs[2] &= ~termios.HUPCL  # avoid spurious DTR/RTS pulse on close
         attrs[4] = termios.B115200
         attrs[5] = termios.B115200
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
@@ -433,6 +439,91 @@ def candidate_ports(port_setting):
     if port_setting and port_setting != "auto":
         return [port_setting] if os.path.exists(port_setting) else []
     return sorted(glob.glob("/dev/cu.usbmodem*"))
+
+
+def _extract_espressif_ports(plist_obj):
+    """Walks an ioreg XML plist tree and returns callout devices under Espressif USB JTAG/serial."""
+    found = []
+
+    def walk(node, under_esp=False):
+        if isinstance(node, dict):
+            is_esp = under_esp or (
+                node.get("idVendor") == ESPRESSIF_VID
+                and node.get("idProduct") == ESPRESSIF_USB_JTAG_PID
+            )
+            if is_esp and isinstance(node.get("IOCalloutDevice"), str):
+                found.append(node["IOCalloutDevice"])
+            for v in node.values():
+                walk(v, is_esp)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, under_esp)
+
+    walk(plist_obj)
+    return found
+
+
+def espressif_usb_ports():
+    """Returns /dev/cu.* paths confirmed via IOKit to be Espressif ESP32-C3 USB JTAG/serial."""
+    try:
+        raw = subprocess.check_output(
+            ["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-a"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return _extract_espressif_ports(plistlib.loads(raw))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def pulse_normal_reset(path):
+    """Pulses RTS (EN=LOW, DTR=HIGH -> normal flash boot, NOT bootloader) on a wedged ESP32-C3."""
+    if not all(hasattr(termios, k) for k in ("TIOCMGET", "TIOCMSET", "TIOCM_DTR", "TIOCM_RTS")):
+        return False
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+        except (OSError, AttributeError):
+            pass
+        buf = bytearray(struct.pack("I", 0))
+        fcntl.ioctl(fd, termios.TIOCMGET, buf, True)
+        status = struct.unpack("I", buf)[0]
+        # Active-low modem lines: DTR clear = GPIO9 HIGH (normal boot), RTS set = EN LOW (reset)
+        reset_bits = (status & ~termios.TIOCM_DTR) | termios.TIOCM_RTS
+        fcntl.ioctl(fd, termios.TIOCMSET, struct.pack("I", reset_bits))
+        time.sleep(0.2)
+        run_bits = status & ~(termios.TIOCM_DTR | termios.TIOCM_RTS)
+        fcntl.ioctl(fd, termios.TIOCMSET, struct.pack("I", run_bits))
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def try_recover_unresponsive_cube(port_setting):
+    """Resets an unresponsive Espressif USB-Serial-JTAG port if verified via VID/PID."""
+    ports = candidate_ports(port_setting)
+    if not ports:
+        return False
+    esp_ports = set(espressif_usb_ports())
+    targets = [p for p in ports if p in esp_ports]
+    if not targets:
+        return False
+    recovered = False
+    for p in targets:
+        log("偵測到方塊無回應，嘗試透過 USB 重置 %s…" % p)
+        if pulse_normal_reset(p):
+            recovered = True
+    if recovered:
+        time.sleep(1.5)
+    return recovered
 
 
 def connect(port_setting, quiet=False):
@@ -736,6 +827,8 @@ def cmd_run(cfg, demo):
     last_send = 0.0
     last_scan = 0.0
     last_reason = None
+    no_reply_streak = 0
+    last_hard_reset = 0.0
     codexbar = None
     mtime = config_mtime()
     sent_display = None
@@ -757,13 +850,24 @@ def cmd_run(cfg, demo):
                 if cube:
                     log("已連線到方塊 %s（韌體 %s）" % (cube.path, info.get("fw")))
                     last_reason = None
+                    no_reply_streak = 0
                     sent_display = None
                     last_send = 0.0
-                elif info != last_reason:
-                    last_reason = info
-                    log({"no-port": "等待方塊插上 USB…",
-                         "busy": "方塊正被其他程式使用，稍後重試…",
-                         "no-reply": "找到序列埠但方塊沒有回應（韌體正確嗎？）"}.get(info, info))
+                else:
+                    if info != last_reason:
+                        last_reason = info
+                        log({"no-port": "等待方塊插上 USB…",
+                             "busy": "方塊正被其他程式使用，稍後重試…",
+                             "no-reply": "找到序列埠但方塊沒有回應（韌體正確嗎？）"}.get(info, info))
+                    if info == "no-reply":
+                        no_reply_streak += 1
+                        if no_reply_streak >= 2 and now - last_hard_reset >= HARD_RESET_COOLDOWN_SECONDS:
+                            last_hard_reset = now
+                            if try_recover_unresponsive_cube(cfg.get("port")):
+                                no_reply_streak = 0
+                                last_scan = 0.0  # retry connect right away
+                    else:
+                        no_reply_streak = 0
 
             if cube is not None:
                 if cfg["display"] and cfg["display"] != sent_display:
