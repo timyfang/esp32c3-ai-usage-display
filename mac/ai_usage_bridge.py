@@ -49,11 +49,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 LAUNCH_LABEL = "com.sd2.ai-usage-bridge"
 PLIST_PATH = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCH_LABEL)
+DEFAULT_LOG_PATH = os.path.expanduser("~/Library/Logs/sd2-ai-usage.log")
+LOG_MAX_BYTES = 512 * 1024  # 512 KB per file (SPEC-2 / A5)
+LOG_BACKUP_COUNT = 2
 
 DEFAULT_CONFIG = {
     "providers": ["claude"],
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
     "rotate_seconds": 10,    # page change between providers on the cube, 0 = off
+    "stale_grace_polls": 3,  # consecutive failures before showing error screen (SPEC-2 / A2)
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
     "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end
 }
@@ -89,7 +93,22 @@ MSG = {
     "error": "CodexBar 錯誤",
     "no_limits": "沒有回報任何額度",
     "no_live": "沒有即時用量資料",
-    "not_found": "這台 Mac 找不到 CodexBar",
+    "not_found": "找不到 CodexBar",
+    # SPEC-3 (A3): Traditional Chinese error summaries + actionable fix hints
+    "err_claude_auth": "Claude 登入已過期",
+    "hint_claude_auth": "請執行 claude auth login",
+    "err_agy": "Antigravity 無法讀取",
+    "hint_agy": "請安裝 agy 或執行 agy login",
+    "err_copilot_auth": "Copilot 尚未授權",
+    "hint_copilot_auth": "請執行 codexbar config login --provider copilot",
+    "err_codex_auth": "ChatGPT 登入已過期",
+    "hint_codex_auth": "請在 CodexBar 重新登入",
+    "err_gemini_auth": "Gemini 尚未登入",
+    "hint_gemini_auth": "請執行 gemini 完成登入",
+    "err_network": "網路連線逾時",
+    "hint_network": "請檢查網路，將自動重試",
+    "hint_not_found": "請安裝 CodexBar CLI",
+    "hint_default": "請在 CodexBar 重新登入",
 }
 # --- display strings (zh-TW) end -------------------------------------------
 
@@ -100,16 +119,66 @@ CODEXBAR_CANDIDATES = [
     "~/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI",
 ]
 
-KEEPALIVE_SECONDS = 30   # resend the last frame so the cube knows the Mac is alive
+KEEPALIVE_SECONDS = 30   # lightweight ping every 30s so the cube knows the Mac is alive
+FULL_SYNC_SECONDS = 600  # periodic safety resend of full usage frame even if unchanged
 SCAN_SECONDS = 5
 CODEXBAR_TIMEOUT = 60
 MAX_FRAME_BYTES = 4000   # firmware line buffer is 4096
 
+_LOG_PATH = DEFAULT_LOG_PATH
+_LAST_ROTATE_CHECK = 0.0
+
 
 # ---------------------------------------------------------------------------
-# Small helpers
+# Small helpers & log rotation (SPEC-2 / A5)
 # ---------------------------------------------------------------------------
+def rotate_log_if_needed(path=None, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUP_COUNT):
+    """Rotates the log file when it exceeds max_bytes, keeping up to `backups` archives.
+    Works safely even when LaunchAgent redirected stdout directly to `path`."""
+    target = path or _LOG_PATH
+    if not target or max_bytes <= 0:
+        return False
+    try:
+        st = os.stat(target)
+    except OSError:
+        return False
+    if st.st_size < max_bytes:
+        return False
+
+    # Check whether stdout (fd 1) points to this exact file (LaunchAgent StandardOutPath).
+    stdout_same = False
+    try:
+        fd_st = os.fstat(sys.stdout.fileno())
+        stdout_same = (fd_st.st_ino == st.st_ino and fd_st.st_dev == st.st_dev)
+    except (OSError, ValueError, AttributeError):
+        stdout_same = False
+
+    try:
+        for i in range(backups, 0, -1):
+            src = "%s.%d" % (target, i - 1) if i > 1 else target
+            dst = "%s.%d" % (target, i)
+            if i == 1:
+                if stdout_same:
+                    sys.stdout.flush()
+                    shutil.copyfile(target, dst)
+                    fd = sys.stdout.fileno()
+                    os.ftruncate(fd, 0)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                else:
+                    os.replace(target, dst)
+            elif os.path.exists(src):
+                os.replace(src, dst)
+        return True
+    except OSError:
+        return False
+
+
 def log(msg):
+    global _LAST_ROTATE_CHECK
+    now = time.time()
+    if now - _LAST_ROTATE_CHECK >= 30.0:
+        _LAST_ROTATE_CHECK = now
+        rotate_log_if_needed()
     print("%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
@@ -222,10 +291,89 @@ def window_to_row(pid, label, w, index):
     }
 
 
+def translate_error(pid, raw_error, diagnostic=""):
+    """Maps raw CodexBar error text to (Traditional Chinese summary, actionable fix hint)."""
+    raw = (raw_error or "").strip()
+    diag = (diagnostic or "").strip()
+    combined = (raw + " " + diag).lower()
+
+    if not raw:
+        return "", ""
+    if raw == MSG["not_found"]:
+        return MSG["not_found"], MSG["hint_not_found"]
+    if any(k in combined for k in (
+        "timed out", "timeout", "network error", "could not connect",
+        "connection refused", "offline", "dns", "temporarily unavailable",
+        "回應逾時",
+    )):
+        return MSG["err_network"], MSG["hint_network"]
+
+    if pid == "claude" and any(k in combined for k in (
+        "cookie", "session key", "oauth", "refresh", "401", "unauthorized",
+        "expired", "login", "auth", "credentials", "forbidden",
+    )):
+        return MSG["err_claude_auth"], MSG["hint_claude_auth"]
+
+    if pid == "antigravity" and (
+        raw == MSG["no_live"] or any(k in combined for k in ("agy", "offline", "login", "auth", "cli"))
+    ):
+        return MSG["err_agy"], MSG["hint_agy"]
+
+    if pid == "copilot" and any(k in combined for k in (
+        "no available fetch strategy", "401", "unauthorized", "token", "login", "auth", "expired",
+    )):
+        return MSG["err_copilot_auth"], MSG["hint_copilot_auth"]
+
+    if pid == "codex" and any(k in combined for k in (
+        "cookie", "oauth", "token", "401", "unauthorized", "expired", "login", "auth", "session",
+    )):
+        return MSG["err_codex_auth"], MSG["hint_codex_auth"]
+
+    if pid == "gemini" and any(k in combined for k in (
+        "gemini", "login", "auth", "401", "unauthorized", "token", "cli",
+    )):
+        return MSG["err_gemini_auth"], MSG["hint_gemini_auth"]
+
+    return clean_text(raw, 120), MSG["hint_default"]
+
+
+class ProviderCache(object):
+    """Keeps last-known good data per provider and degrades gracefully during brief failures (A2)."""
+
+    def __init__(self, grace_polls=3):
+        self.grace_polls = max(1, int(grace_polls))
+        self.last_good = {}
+        self.fail_count = {}
+
+    def apply(self, pid, entry):
+        if not entry.get("error"):
+            clean = json.loads(json.dumps(entry))
+            clean["stale"] = False
+            clean["hint"] = ""
+            self.last_good[pid] = clean
+            self.fail_count[pid] = 0
+            return clean
+
+        fails = self.fail_count.get(pid, 0) + 1
+        self.fail_count[pid] = fails
+        if pid in self.last_good and fails < self.grace_polls:
+            cached = json.loads(json.dumps(self.last_good[pid]))
+            cached["stale"] = True
+            cached["error"] = ""
+            cached["hint"] = ""
+            log("  %-11s 暫時失敗（%d/%d），保留舊資料並變暗：%s" % (
+                pid, fails, self.grace_polls, entry["error"]))
+            return cached
+
+        out = json.loads(json.dumps(entry))
+        out["stale"] = False
+        return out
+
+
 def fetch_provider(codexbar, pid):
     """Runs `codexbar usage --provider <pid> --json` and returns one cube provider entry."""
     name, titles = PROVIDERS[pid]
-    entry = {"name": name, "updated": 0, "error": "", "rows": []}
+    entry = {"name": name, "updated": 0, "error": "", "hint": "", "stale": False, "rows": []}
     try:
         proc = subprocess.run(
             [codexbar, "usage", "--provider", pid, "--json"],
@@ -233,10 +381,11 @@ def fetch_provider(codexbar, pid):
             timeout=CODEXBAR_TIMEOUT, check=False,
         )
     except subprocess.TimeoutExpired:
-        entry["error"] = MSG["timeout"]
+        entry["error"], entry["hint"] = translate_error(pid, MSG["timeout"])
         return entry
     except OSError as e:
-        entry["error"] = clean_text(MSG["cannot_run"] % ascii_only(e, 90), 127)
+        raw = clean_text(MSG["cannot_run"] % ascii_only(e, 90), 127)
+        entry["error"], entry["hint"] = translate_error(pid, raw)
         return entry
 
     out = proc.stdout.decode("utf-8", "replace").strip()
@@ -246,21 +395,24 @@ def fetch_provider(codexbar, pid):
         data = None
     if data is None:
         err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-        entry["error"] = clean_text(MSG["exit"] % (
+        raw = clean_text(MSG["exit"] % (
             proc.returncode, ascii_only(err[0], 90) if err else MSG["no_output"]), 127)
+        entry["error"], entry["hint"] = translate_error(pid, raw)
         return entry
 
     items = data if isinstance(data, list) else [data]
     item = next((i for i in items if isinstance(i, dict) and i.get("provider") == pid),
                 items[0] if items else {})
     if not isinstance(item, dict):
-        entry["error"] = MSG["unexpected"]
+        entry["error"], entry["hint"] = translate_error(pid, MSG["unexpected"])
         return entry
 
+    diag = clean_text(item.get("diagnostic") or "", 300)
     if item.get("error"):
         e = item["error"]
         msg = e.get("message") if isinstance(e, dict) else str(e)
-        entry["error"] = ascii_only(msg, 120) or MSG["error"]
+        raw = ascii_only(msg, 120) or MSG["error"]
+        entry["error"], entry["hint"] = translate_error(pid, raw, diag)
         return entry
 
     usage = item.get("usage") or {}
@@ -280,25 +432,28 @@ def fetch_provider(codexbar, pid):
             if r:
                 rows.append(r)
     if not rows:
-        entry["error"] = MSG["no_live"] if len(extra) < len(windows) else MSG["no_limits"]
-        if item.get("diagnostic"):
-            log("  %-11s CodexBar：%s" % (pid, clean_text(item["diagnostic"], 300)))
+        raw = MSG["no_live"] if len(extra) < len(windows) else MSG["no_limits"]
+        entry["error"], entry["hint"] = translate_error(pid, raw, diag)
+        if diag:
+            log("  %-11s CodexBar：%s" % (pid, diag))
         return entry
     entry["rows"] = rows[:3]
     entry["updated"] = parse_iso(usage.get("updatedAt")) or int(time.time())
     return entry
 
 
-def fetch_all(codexbar, providers):
+def fetch_all(codexbar, providers, cache=None):
     result = []
     for pid in providers:
         t0 = time.time()
         e = fetch_provider(codexbar, pid)
         if e["error"]:
-            log("  %-11s 錯誤：%s" % (pid, e["error"]))
+            log("  %-11s 錯誤：%s（%s）" % (pid, e["error"], e.get("hint") or ""))
         else:
             summary = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
             log("  %-11s %s  (%.1fs)" % (pid, summary, time.time() - t0))
+        if cache is not None:
+            e = cache.apply(pid, e)
         result.append(e)
     return result
 
@@ -323,6 +478,24 @@ def demo_providers():
             {"label": p[1], "pct": 23.0, "reset": now + 12 * 86400 + 6 * 3600, "win": 43200},
         ]},
     ]
+
+
+def build_ping():
+    return {
+        "type": "ping",
+        "now": int(time.time()),
+        "tz": local_tz_minutes(),
+    }
+
+
+def frame_signature(providers, rotate_seconds):
+    """Canonical signature of payload content (excluding wall-clock `now`) for E4 diff check."""
+    return json.dumps(
+        {"rotate": int(rotate_seconds), "providers": providers[:6]},
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=True,
+    )
 
 
 def build_frame(providers, rotate_seconds):
@@ -819,12 +992,16 @@ def cmd_screenshot(cfg, path, all_pages, demo, scale):
 
 
 def cmd_run(cfg, demo):
+    rotate_log_if_needed()
     log("SD2 AI Usage bridge v%s 啟動（%s）" % (VERSION, "示範資料" if demo else
                                               "服務：" + ", ".join(cfg["providers"])))
     cube = None
     providers = None
+    cache = ProviderCache(cfg.get("stale_grace_polls", 3))
     last_poll = 0.0
     last_send = 0.0
+    last_full_send = 0.0
+    last_sent_sig = None
     last_scan = 0.0
     last_reason = None
     no_reply_streak = 0
@@ -841,8 +1018,10 @@ def cmd_run(cfg, demo):
             if m != mtime:
                 mtime = m
                 cfg = load_config()
+                cache.grace_polls = max(1, int(cfg.get("stale_grace_polls", 3)))
                 log("設定檔已更新")
                 last_poll = 0.0
+                last_sent_sig = None
 
             if cube is None and now - last_scan >= SCAN_SECONDS:
                 last_scan = now
@@ -853,6 +1032,8 @@ def cmd_run(cfg, demo):
                     no_reply_streak = 0
                     sent_display = None
                     last_send = 0.0
+                    last_full_send = 0.0
+                    last_sent_sig = None
                 else:
                     if info != last_reason:
                         last_reason = info
@@ -875,26 +1056,32 @@ def cmd_run(cfg, demo):
                     sent_display = dict(cfg["display"])
                     log("已套用顯示設定 %s" % json.dumps(sent_display))
 
-                force = False
                 if demo:
-                    if now - last_send >= KEEPALIVE_SECONDS:
+                    if providers is None or now - last_full_send >= KEEPALIVE_SECONDS:
                         providers = demo_providers()
-                        force = True
                 elif providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"])):
                     codexbar = codexbar or find_codexbar()
                     last_poll = now
                     if codexbar:
                         log("向 CodexBar 讀取用量…")
-                        providers = fetch_all(codexbar, cfg["providers"])
+                        providers = fetch_all(codexbar, cfg["providers"], cache=cache)
                     else:
                         log("找不到 CodexBar CLI（brew install --cask steipete/tap/codexbar）")
                         providers = [{"name": "CodexBar", "updated": 0, "rows": [],
-                                      "error": MSG["not_found"]}]
-                    force = True
+                                      "error": MSG["not_found"], "hint": MSG["hint_not_found"],
+                                      "stale": False}]
 
-                if providers and (force or now - last_send >= KEEPALIVE_SECONDS):
-                    cube.send(build_frame(providers, cfg["rotate_seconds"]))
-                    last_send = now
+                if providers:
+                    sig = frame_signature(providers, cfg["rotate_seconds"])
+                    need_full = (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
+                    if need_full:
+                        cube.send(build_frame(providers, cfg["rotate_seconds"]))
+                        last_sent_sig = sig
+                        last_full_send = now
+                        last_send = now
+                    elif now - last_send >= KEEPALIVE_SECONDS:
+                        cube.send(build_ping())
+                        last_send = now
 
                 for msg in cube.read_messages(0.0):
                     if msg.get("type") == "error":

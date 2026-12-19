@@ -24,7 +24,9 @@ struct UsageRow {
 struct ProviderView {
   char name[24];
   char error[128];      // UTF-8; non-empty -> show error screen for this provider
+  char hint[96];        // UTF-8; actionable fix hint shown on the error screen (SPEC-3)
   uint32_t updatedEpoch;  // when CodexBar last fetched this data (UTC), 0 = unknown
+  bool stale;           // true when showing last-known data during transient failure (SPEC-2)
   uint8_t rowCount;
   UsageRow rows[MAX_ROWS];
 };

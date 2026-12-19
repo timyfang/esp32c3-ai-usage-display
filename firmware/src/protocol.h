@@ -3,8 +3,9 @@
 // Host -> device: one JSON object per line ("\n" terminated).
 //
 //   {"type":"hello"}
+//   {"type":"ping","now":1765180000,"tz":480}     (lightweight keepalive, SPEC-2)
 //   {"type":"usage","now":1765180000,"tz":480,"rotate":10,
-//    "providers":[{"name":"Claude","updated":1765179900,"error":"",
+//    "providers":[{"name":"Claude","updated":1765179900,"error":"","hint":"","stale":false,
 //                  "rows":[{"label":"5h session","pct":37.5,"reset":1765190000,"win":300}]}]}
 //   {"type":"config","invert":true,"rotation":0,"swap_rb":false,
 //    "brightness":80,"bl_active_high":false}      (any subset of keys)
@@ -12,7 +13,7 @@
 //
 // Text fields are UTF-8 (JSON \u escapes are decoded by ArduinoJson).
 //
-// Device -> host: one JSON object per line (hello / ack / config / error).
+// Device -> host: one JSON object per line (hello / ack / pong / config / error).
 // "snap" is answered with {"type":"snap","w":240,"h":240,"format":"rgb565be",
 // "bytes":115200} followed by exactly that many raw bytes (row by row,
 // big-endian RGB565, as drawn: red/blue already swapped when swap_rb is on),
@@ -21,7 +22,7 @@
 
 #include "model.h"
 
-enum class MsgType { Usage, Config, Hello, Snap, Invalid };
+enum class MsgType { Usage, Config, Hello, Snap, Ping, Invalid };
 
 // Parses one line and updates state/config. `cfgChanged` is set when a
 // config message changed at least one value.

@@ -26,10 +26,19 @@ static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static bool g_swapRB = false;
+static bool g_staleDim = false;  // SPEC-2: dims colours ~48% while showing stale fallback data
 
 void uiSetSwapRB(bool swap) { g_swapRB = swap; }
 
+static uint16_t scaleRgb565(uint16_t c, uint8_t num, uint8_t den) {
+  uint16_t r = (((c >> 11) & 0x1F) * num) / den;
+  uint16_t g = (((c >> 5) & 0x3F) * num) / den;
+  uint16_t b = ((c & 0x1F) * num) / den;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 static uint16_t C(uint16_t c) {
+  if (g_staleDim && c != 0) c = scaleRgb565(c, 13, 25);
   if (!g_swapRB) return c;
   return (uint16_t)(((c & 0x001F) << 11) | (c & 0x07E0) | ((c & 0xF800) >> 11));
 }
@@ -46,6 +55,8 @@ static const uint16_t COL_GREEN  = rgb(48, 209, 88);
 static const uint16_t COL_YELLOW = rgb(255, 214, 10);
 static const uint16_t COL_ORANGE = rgb(255, 159, 10);
 static const uint16_t COL_RED    = rgb(255, 69, 58);
+static const uint16_t COL_CYAN   = rgb(50, 210, 242);
+static const uint16_t COL_CARD   = rgb(22, 25, 32);
 
 static const int W = 240;
 static const int PAD = 12;
@@ -304,7 +315,7 @@ static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz)
 
 // Centred, word-wrapped text (breaks inside long words and CJK runs), "…" on overflow.
 static void drawWrapped(TFT_eSPI& g, const char* msg, int yFirst, int lineH, int maxLines,
-                        uint16_t col) {
+                        uint16_t col, uint16_t bg = COL_BG) {
   useFont(g, F_SMALL);
   char line[160];
   const char* p = msg;
@@ -318,7 +329,7 @@ static void drawWrapped(TFT_eSPI& g, const char* msg, int yFirst, int lineH, int
       if (len + n >= sizeof(line) - 4) break;
       memcpy(line + len, q, n);
       line[len + n] = '\0';
-      if (g.textWidth(prep(line)) > CONTENT_W) break;
+      if (g.textWidth(prep(line)) > CONTENT_W - 12) break;
       len += n;
       q += n;
       if (*q == ' ') lastSpace = len;
@@ -332,16 +343,16 @@ static void drawWrapped(TFT_eSPI& g, const char* msg, int yFirst, int lineH, int
       while (len > 0) {
         char trial[164];
         snprintf(trial, sizeof(trial), "%s…", line);
-        if (g.textWidth(prep(trial)) <= CONTENT_W) break;
+        if (g.textWidth(prep(trial)) <= CONTENT_W - 12) break;
         do { len--; } while (len > 0 && ((uint8_t)line[len] & 0xC0) == 0x80);
         line[len] = '\0';
       }
       strcat(line, "…");
-      text(g, F_SMALL, C_BASELINE, col, COL_BG, line, W / 2, yFirst + ln * lineH);
+      text(g, F_SMALL, C_BASELINE, col, bg, line, W / 2, yFirst + ln * lineH);
       return;
     }
     line[len] = '\0';
-    text(g, F_SMALL, C_BASELINE, col, COL_BG, line, W / 2, yFirst + ln * lineH);
+    text(g, F_SMALL, C_BASELINE, col, bg, line, W / 2, yFirst + ln * lineH);
     p += len;
   }
 }
@@ -359,15 +370,28 @@ static void drawHeader(TFT_eSPI& g, const char* name, uint32_t now, int32_t tz) 
 
 static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, uint32_t nowMs,
                        uint32_t now) {
+  const bool prevDim = g_staleDim;
+  g_staleDim = false;  // keep footer status readable even when page content is dimmed
   const int cy = 226;
   bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
-  char msg[40] = "";
+  char msg[48] = "";
   uint16_t col = COL_DIM;
   uint16_t dot = COL_GREEN;
   if (linkLost) {
     snprintf(msg, sizeof(msg), "Mac 未連線");
     col = COL_RED;
     dot = COL_RED;
+  } else if (v.stale) {
+    col = COL_ORANGE;
+    dot = COL_ORANGE;
+    if (v.updatedEpoch > 0 && now > 0) {
+      long age = (long)((int64_t)now - (int64_t)v.updatedEpoch);
+      if (age < 60)        snprintf(msg, sizeof(msg), "暫離 · 舊資料");
+      else if (age < 3600) snprintf(msg, sizeof(msg), "暫離 · %ld 分鐘前", age / 60);
+      else                 snprintf(msg, sizeof(msg), "暫離 · %ld 小時前", age / 3600);
+    } else {
+      snprintf(msg, sizeof(msg), "暫離 · 舊資料");
+    }
   } else if (v.updatedEpoch > 0 && now > 0) {
     long age = (long)((int64_t)now - (int64_t)v.updatedEpoch);
     if (age < 0) age = 0;
@@ -398,6 +422,7 @@ static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, u
       x += w + gap;
     }
   }
+  g_staleDim = prevDim;
 }
 
 static void drawWaiting(TFT_eSPI& g, uint32_t nowMs) {
@@ -426,18 +451,26 @@ static void drawWaiting(TFT_eSPI& g, uint32_t nowMs) {
   text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, "韌體 v" FW_VERSION, W / 2, 228);
 }
 
-static void drawError(TFT_eSPI& g, const char* msg) {
-  g.fillSmoothCircle(W / 2, 78, 20, C(COL_RED), C(COL_BG));
-  text(g, F_TITLE, C_BASELINE, COL_TEXT, COL_RED, "!", W / 2, 86);
-  text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, "無法讀取用量", W / 2, 128);
-  drawWrapped(g, msg, 152, 18, 3, COL_MUTED);
-  text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, "請確認 CodexBar 的登入狀態", W / 2, 206);
+static void drawError(TFT_eSPI& g, const char* msg, const char* hint) {
+  g.fillSmoothCircle(W / 2, 70, 19, C(COL_RED), C(COL_BG));
+  text(g, F_TITLE, C_BASELINE, COL_TEXT, COL_RED, "!", W / 2, 78);
+  text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, "無法讀取用量", W / 2, 114);
+  drawWrapped(g, msg, 136, 17, 2, COL_MUTED, COL_BG);
+  const char* tip = (hint && hint[0]) ? hint : "請確認 CodexBar 的登入狀態";
+  g.fillSmoothRoundRect(PAD, 166, CONTENT_W, 42, 8, C(COL_CARD), C(COL_BG));
+  int tw = textW(g, F_SMALL, tip);
+  if (tw <= CONTENT_W - 14) {
+    text(g, F_SMALL, C_BASELINE, COL_CYAN, COL_CARD, tip, W / 2, 192);
+  } else {
+    drawWrapped(g, tip, 184, 16, 2, COL_CYAN, COL_CARD);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs) {
+  g_staleDim = false;
   g.setTextWrap(false, false);
   g.fillRect(0, 0, W, W, C(COL_BG));
 
@@ -448,10 +481,12 @@ void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs) {
 
   const uint32_t now = stateNowEpoch(st, nowMs);
   const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
+  g_staleDim = v.stale && !v.error[0];
   drawHeader(g, v.name, now, st.tzOffsetMin);
 
   if (v.error[0]) {
-    drawError(g, v.error);
+    g_staleDim = false;
+    drawError(g, v.error, v.hint);
   } else if (v.rowCount == 0) {
     text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
   } else if (v.rowCount == 1) {
@@ -468,4 +503,5 @@ void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs) {
   }
 
   drawFooter(g, st, v, nowMs, now);
+  g_staleDim = false;
 }

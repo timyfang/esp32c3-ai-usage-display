@@ -35,6 +35,7 @@ static bool discarding = false;
 
 static bool dirty = true;
 static uint32_t lastDraw = 0;
+static uint64_t lastRenderSig = 0;
 static bool screenOff = false;  // inside the configured night hours
 
 // ---------------------------------------------------------------------------
@@ -238,6 +239,9 @@ static void handleCompleteLine(const char* line, size_t len) {
     case MsgType::Snap:
       sendScreenshot();
       break;
+    case MsgType::Ping:
+      Serial.print("{\"type\":\"pong\"}\n");
+      break;
     case MsgType::Invalid:
       Serial.print("{\"type\":\"error\",\"message\":\"invalid line\"}\n");
       break;
@@ -270,6 +274,24 @@ static void pollSerial() {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+// Lightweight display signature so loop() skips redundant SPI redraws when
+// nothing visible changed (SPEC-2 / E4).
+static uint64_t computeRenderSig(uint32_t nowMs) {
+  if (!st.hasData || st.providerCount == 0) {
+    return 0x100000000ULL | (uint64_t)((nowMs / 1000UL) % 4UL);
+  }
+  const uint32_t nowEp = stateNowEpoch(st, nowMs);
+  const uint32_t nowMin = nowEp / 60UL;
+  const bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
+  const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
+  uint64_t sig = ((uint64_t)nowMin << 16)
+               | ((uint64_t)(st.active & 0x0F) << 8)
+               | ((uint64_t)(st.providerCount & 0x0F) << 4)
+               | (linkLost ? 2ULL : 0ULL)
+               | (v.stale ? 1ULL : 0ULL);
+  return sig;
+}
+
 static void render(uint32_t nowMs) {
   if (sprOk) {
     uiDraw(spr, st, nowMs);
@@ -278,6 +300,7 @@ static void render(uint32_t nowMs) {
     uiDraw(tft, st, nowMs);  // fallback without off-screen buffer (may flicker)
   }
   lastDraw = nowMs;
+  lastRenderSig = computeRenderSig(nowMs);
   dirty = false;
 }
 
@@ -388,6 +411,11 @@ void loop() {
     }
   }
 
-  if (!screenOff && (dirty || nowMs - lastDraw >= 1000)) render(nowMs);
+  if (!screenOff) {
+    const uint64_t sig = computeRenderSig(nowMs);
+    if (dirty || sig != lastRenderSig) {
+      render(nowMs);
+    }
+  }
   delay(10);
 }

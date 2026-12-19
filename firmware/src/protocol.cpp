@@ -42,7 +42,9 @@ static void parseUsage(JsonDocument& doc, AppState& st, uint32_t nowMs) {
     memset(&v, 0, sizeof(v));
     copyStr(v.name, sizeof(v.name), p["name"] | "?");
     copyStr(v.error, sizeof(v.error), p["error"] | "");
+    copyStr(v.hint, sizeof(v.hint), p["hint"] | "");
     v.updatedEpoch = p["updated"] | 0UL;
+    v.stale = p["stale"] | false;
 
     uint8_t r = 0;
     for (JsonObject row : p["rows"].as<JsonArray>()) {
@@ -116,6 +118,16 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
   return changed;
 }
 
+static void parsePing(JsonDocument& doc, AppState& st, uint32_t nowMs) {
+  uint32_t hostNow = doc["now"] | 0UL;
+  if (hostNow > 0) {
+    st.syncEpoch = hostNow;
+    st.syncMillis = nowMs;
+  }
+  st.tzOffsetMin = doc["tz"] | st.tzOffsetMin;
+  st.lastFrameMillis = nowMs;
+}
+
 MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cfg,
                    uint32_t nowMs, bool& cfgChanged) {
   cfgChanged = false;
@@ -127,6 +139,10 @@ MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cf
   if (strcmp(type, "usage") == 0) {
     parseUsage(doc, st, nowMs);
     return MsgType::Usage;
+  }
+  if (strcmp(type, "ping") == 0) {
+    parsePing(doc, st, nowMs);
+    return MsgType::Ping;
   }
   if (strcmp(type, "config") == 0) {
     cfgChanged = parseConfig(doc, cfg);
