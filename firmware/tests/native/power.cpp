@@ -86,6 +86,30 @@ int main(int argc, char** argv) {
     checkBacklight(false);
     tick(62000, R"({"type":"screen","off":false})");
     checkBacklight(true);
+  } else if (!strcmp(name, "threshold")) {
+    const char* high = R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":91}]}]})";
+    tick(1000, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":75}]}]})");
+    CHECK(st.active == 0);
+    tick(2000, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":85}]}]})");
+    CHECK(st.active == 1);
+    tick(21999);
+    CHECK(st.active == 1);
+    tick(22000);
+    CHECK(st.active == 0);
+    tick(23000, high);
+    CHECK(st.active == 1);
+    tick(43000);
+    CHECK(st.active == 0);
+    tick(44000, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT","stale":true,"rows":[{"pct":91}]}]})");
+    tick(45000, high);
+    CHECK(st.active == 0);
+    tick(46000, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":89.6}]}]})");
+    CHECK(providerAlertLevel(st.providers[1], cfg) == 1);
+  } else if (!strcmp(name, "long-uptime")) {
+    tick(25u * 86400000u, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT"}]})");
+    CHECK(st.active == 1);
+    tick(25u * 86400000u + 10000);
+    CHECK(st.active == 0);
   } else {
     return 2;
   }

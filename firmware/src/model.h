@@ -99,7 +99,7 @@ struct AppState {
 
   // SPEC-5: edge-triggered high-usage jump state
   uint8_t prevMaxPct[MAX_PROVIDERS] = {0};
-  uint32_t alertHoldUntilMs = 0;
+  uint32_t alertHoldMs = 0;  // minimum dwell time from lastRotateMillis
 
   // SPEC-6: transient (RAM-only, never NVS) host lock/sleep screen-off flag
   bool hostScreenOff = false;
@@ -117,7 +117,7 @@ inline uint8_t providerMaxPct(const ProviderView& v) {
   }
   if (mx < 0.0f) return 0;
   if (mx > 100.0f) return 100;
-  return (uint8_t)(mx + 0.5f);
+  return (uint8_t)mx;  // 89.6% has not crossed a 90% threshold
 }
 
 // Virtual page count for the active UI style (SPEC-8).

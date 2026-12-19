@@ -417,9 +417,10 @@ void loop() {
 
   const uint8_t pageCount = virtualPageCount(st, cfg);
   if (pageCount > 1 && st.rotateSec > 0 && !st.alert.active &&
-      (int32_t)(nowMs - st.alertHoldUntilMs) >= 0 &&
+      nowMs - st.lastRotateMillis >= st.alertHoldMs &&
       nowMs - st.lastRotateMillis >= (uint32_t)st.rotateSec * 1000UL) {
     st.active = (uint8_t)((st.active + 1) % pageCount);
+    st.alertHoldMs = 0;
     st.lastRotateMillis = nowMs;
     dirty = true;
   }

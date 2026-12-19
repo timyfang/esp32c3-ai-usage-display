@@ -43,8 +43,10 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
   for (JsonObject p : arr) {
     if (n >= MAX_PROVIDERS) break;
     ProviderView& v = st.providers[n];
+    const char* name = p["name"] | "?";
+    const bool sameProvider = hadPrev && n < st.providerCount && !strcmp(v.name, name);
     memset(&v, 0, sizeof(v));
-    copyStr(v.name, sizeof(v.name), p["name"] | "?");
+    copyStr(v.name, sizeof(v.name), name);
     copyStr(v.error, sizeof(v.error), p["error"] | "");
     copyStr(v.hint, sizeof(v.hint), p["hint"] | "");
     v.updatedEpoch = p["updated"] | 0UL;
@@ -73,8 +75,12 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
 
     // SPEC-5 (C1): detect newly crossed warn/crit threshold to auto-jump once.
     uint8_t curMax = providerMaxPct(v);
-    uint8_t prevMax = hadPrev ? st.prevMaxPct[n] : curMax;
-    if (hadPrev && !v.error[0] && !v.stale) {
+    // Never treat a missing reading as a drop to 0%. A new provider must
+    // establish a baseline before it can generate a threshold crossing.
+    if (!sameProvider) st.prevMaxPct[n] = UINT8_MAX;
+    uint8_t prevMax = st.prevMaxPct[n];
+    if (!v.error[0] && !v.stale && v.rowCount > 0) {
+      st.prevMaxPct[n] = curMax;
       bool crossedCrit = (cfg.critPct > 0 && curMax >= cfg.critPct && prevMax < cfg.critPct);
       bool crossedWarn = (cfg.warnPct > 0 && curMax >= cfg.warnPct && prevMax < cfg.warnPct);
       if (crossedCrit && jumpSeverity < 2) {
@@ -85,7 +91,6 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
         jumpSeverity = 1;
       }
     }
-    st.prevMaxPct[n] = curMax;
     n++;
   }
   st.providerCount = n;
@@ -113,7 +118,7 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
     st.lastRotateMillis = nowMs;
     uint32_t holdMs = (uint32_t)st.rotateSec * 2000UL;
     if (holdMs < 20000UL) holdMs = 20000UL;
-    st.alertHoldUntilMs = nowMs + holdMs;
+    st.alertHoldMs = holdMs;
   }
 }
 

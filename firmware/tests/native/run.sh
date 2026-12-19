@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Each case starts with a fresh copy of the firmware's static state.
 status=0
-for test in idle bus-reset heartbeat night lock; do
+for test in idle bus-reset heartbeat night lock threshold long-uptime; do
   "$tmp/power" "$test" || status=1
 done
 exit "$status"
