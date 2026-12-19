@@ -296,6 +296,24 @@ class TestSpec6MacLockAndDisplaySleep(unittest.TestCase):
 
 
 class TestSpec7ClaudeHooksAndIpc(unittest.TestCase):
+    def test_remove_only_this_script_in_mixed_group(self):
+        script = "/test/my project/claude_hook.py"
+        own = {"type": "command", "command": bridge._build_claude_hook_command(script)}
+        other = {"type": "command", "command": "python3 /elsewhere/claude_hook.py"}
+        extra = {"type": "command", "command": "echo keep"}
+        settings = {"hooks": {"Stop": [{"matcher": "x", "hooks": [other, own, extra]}]}}
+        removed = bridge.merge_claude_hooks(settings, script, remove=True)
+        self.assertEqual(removed, {"hooks": {"Stop": [{"matcher": "x", "hooks": [other, extra]}]}})
+        self.assertEqual(len(settings["hooks"]["Stop"][0]["hooks"]), 3)
+        installed = bridge.merge_claude_hooks(removed, script)
+        self.assertEqual(bridge.merge_claude_hooks(installed, script), installed)
+        self.assertEqual(bridge.merge_claude_hooks(installed, script, remove=True), removed)
+
+    def test_wrong_hook_schema_is_not_replaced(self):
+        for settings in ([], {"hooks": []}, {"hooks": {"Stop": "unrecognised"}}):
+            with self.assertRaises(TypeError):
+                bridge.merge_claude_hooks(settings)
+
     def test_claude_hook_event_mapping_and_duration_filter(self):
         import claude_hook
 

@@ -31,6 +31,7 @@ import os
 import plistlib
 import re
 import select
+import shlex
 import shutil
 import socket
 import struct
@@ -714,24 +715,28 @@ def drain_ipc_messages(srv):
 
 def _build_claude_hook_command(hook_script=CLAUDE_HOOK_SCRIPT):
     py = shutil.which("python3") or sys.executable or "/usr/bin/python3"
-    return f"{py} {hook_script}"
+    return shlex.join([py, hook_script])
 
 
-def _is_sd2_hook_entry(entry):
-    if not isinstance(entry, dict):
+def _is_sd2_command(command, hook_script):
+    if not isinstance(command, dict) or command.get("type") != "command":
         return False
-    for h in entry.get("hooks") or []:
-        if isinstance(h, dict) and "claude_hook.py" in str(h.get("command") or ""):
-            return True
-    return False
+    try:
+        args = shlex.split(str(command.get("command", "")))
+    except ValueError:
+        return False
+    return (len(args) == 2 and args[1] == hook_script
+            and re.fullmatch(r"python3(?:\.\d+)?", os.path.basename(args[0])) is not None)
 
 
 def merge_claude_hooks(settings, hook_script=CLAUDE_HOOK_SCRIPT, remove=False):
     """Returns a new settings dict with SD2 hooks cleanly added or removed."""
-    out = json.loads(json.dumps(settings if isinstance(settings, dict) else {}))
-    hooks = out.get("hooks")
+    if not isinstance(settings, dict):
+        raise TypeError("Claude 設定不是 JSON 物件")
+    out = json.loads(json.dumps(settings))
+    hooks = out.get("hooks", {})
     if not isinstance(hooks, dict):
-        hooks = {}
+        raise TypeError("Claude hooks 格式不符")
 
     cmd = _build_claude_hook_command(hook_script)
     new_entry = {
@@ -740,7 +745,18 @@ def merge_claude_hooks(settings, hook_script=CLAUDE_HOOK_SCRIPT, remove=False):
         ]
     }
     for ev in CLAUDE_HOOK_EVENTS:
-        existing = [x for x in (hooks.get(ev) or []) if not _is_sd2_hook_entry(x)]
+        entries = hooks.get(ev, [])
+        if not isinstance(entries, list):
+            raise TypeError(f"Claude hooks 的 {ev} 格式不符")
+        existing = []
+        for entry in entries:
+            commands = entry.get("hooks") if isinstance(entry, dict) else None
+            if isinstance(commands, list) and commands:
+                kept = [h for h in commands if not _is_sd2_command(h, hook_script)]
+                if not kept:
+                    continue
+                entry["hooks"] = kept
+            existing.append(entry)
         if not remove:
             existing.append(json.loads(json.dumps(new_entry)))
         if existing:
@@ -770,7 +786,14 @@ def cmd_claude_hooks(action, settings_path=CLAUDE_SETTINGS_PATH):
         before_obj = {}
 
     remove = (action == "uninstall")
-    after_obj = merge_claude_hooks(before_obj, remove=remove)
+    try:
+        after_obj = merge_claude_hooks(before_obj, remove=remove)
+    except TypeError as e:
+        print(f"{e}，未變更設定檔。")
+        return 1
+    if before_obj == after_obj:
+        print("設定檔已經是目標狀態，無需變更。")
+        return 0
     after_text = json.dumps(after_obj, indent=2, ensure_ascii=False) + "\n"
 
     diff = "".join(difflib.unified_diff(
@@ -779,17 +802,16 @@ def cmd_claude_hooks(action, settings_path=CLAUDE_SETTINGS_PATH):
         fromfile=settings_path + " (before)",
         tofile=settings_path + " (after)",
     ))
-    if not diff:
-        print("設定檔已經是目標狀態，無需變更。")
-        return 0
     if action == "preview":
         print(diff)
         return 0
 
     os.makedirs(os.path.dirname(settings_path), exist_ok=True)
     if os.path.exists(settings_path):
-        backup = "{}.sd2-backup-{}".format(settings_path, time.strftime("%Y%m%d-%H%M%S"))
-        shutil.copy2(settings_path, backup)
+        backup = f"{settings_path}.sd2-backup-{dt.datetime.now():%Y%m%d-%H%M%S-%f}"
+        with open(backup, "xb") as saved:
+            os.fchmod(saved.fileno(), 0o600)
+            saved.write(before_text.encode("utf-8"))
         print(f"已備份原設定檔至：{backup}")
     tmp = settings_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
