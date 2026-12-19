@@ -2,11 +2,14 @@
 
 把桌上的 SD2「ESP32-C3 小電視」方塊，改造成 AI 方案用量顯示器。Claude、ChatGPT（Codex）、Gemini、GitHub Copilot、Cursor、Antigravity 的 5 小時額度、每週額度和重置倒數，全部以繁體中文顯示，每 10 秒自動換頁。
 
-| 開機畫面 | 三條額度 | 兩條額度 | 一條額度 |
-| :---: | :---: | :---: | :---: |
-| ![開機畫面](docs/images/boot.png) | ![三條額度](docs/images/three-rows.png) | ![兩條額度](docs/images/cards.png) | ![一條額度](docs/images/ring.png) |
+## 第一代畫面（v1.3.0）
 
-<sub>以上都是用 `--screenshot` 從方塊直接抓下來的實機畫面（示範資料）。</sub>
+| 開機 | Claude | ChatGPT | Antigravity | Copilot |
+| :---: | :---: | :---: | :---: | :---: |
+| ![第一代開機畫面](docs/images/v1/boot.png) | ![第一代 Claude 頁，兩條額度](docs/images/v1/claude.png) | ![第一代 ChatGPT 頁，兩條額度](docs/images/v1/chatgpt.png) | ![第一代 Antigravity 頁，三條額度](docs/images/v1/antigravity.png) | ![第一代 Copilot 頁，一條額度](docs/images/v1/copilot.png) |
+| 等待連線、檢查顏色 | 兩條 | 兩條 | 三條 | 一條 |
+
+<sub>都是 2026-12-10 用 `--screenshot` 從方塊直接抓下來的實機畫面。Claude 和 Antigravity 是真實用量，ChatGPT 和 Copilot 是示範資料。</sub>
 
 ## 特色
 
@@ -139,7 +142,7 @@ bash firmware/flash.sh
 python3 mac/ai_usage_bridge.py --demo --once
 ```
 
-方塊會輪流顯示三頁示範資料：Claude（三條）、ChatGPT（兩列）、Copilot（圓環）。畫面不對的話，照下表調整。設定會同時存進方塊和 `mac/config.json`，重新開機也會保留：
+方塊會輪流顯示三頁示範資料：Claude（三條）、ChatGPT（兩列）、Copilot（圓環）。Claude 的第三條只是用來檢查顏色，實際用量是 CodexBar 回報幾條就顯示幾條。畫面不對的話，照下表調整。設定會同時存進方塊和 `mac/config.json`，重新開機也會保留：
 
 | 你看到的 | 指令 |
 | --- | --- |
