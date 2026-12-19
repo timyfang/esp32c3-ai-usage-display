@@ -15,10 +15,14 @@ static const uint8_t MAX_ROWS = 3;
 static const uint32_t LINK_TIMEOUT_MS = 120000;
 
 struct UsageRow {
-  char label[48];      // UTF-8 (Chinese labels are 3 bytes per character)
+  char label[48];       // UTF-8 (Chinese labels are 3 bytes per character)
   float pct;            // used, 0..100
   uint32_t resetEpoch;  // UTC seconds, 0 = unknown
   uint32_t windowMin;   // window length in minutes, 0 = unknown
+  bool hasPace;         // true when pace projection is available (SPEC-4 / B1)
+  bool paceRunout;      // true if projected to run out before reset
+  int8_t paceDelta;     // -100..+100 (negative = % in reserve, positive = % ahead)
+  uint32_t paceEtaSec;  // seconds until 100% when paceRunout == true
 };
 
 struct ProviderView {
@@ -41,6 +45,11 @@ struct DisplayConfig {
   // Equal values = feature off. Start > end means the window crosses midnight.
   uint16_t nightStart = 0;
   uint16_t nightEnd = 0;
+  // Alert thresholds in % (0 = disabled) (SPEC-5 / C1).
+  uint8_t warnPct = 80;
+  uint8_t critPct = 90;
+  // Auto screen-off after Mac silence in seconds (0 = disabled) (SPEC-6 / E1).
+  uint16_t idleOffSec = 300;
 };
 
 struct AppState {
@@ -56,7 +65,34 @@ struct AppState {
   uint16_t rotateSec = 10;   // 0 = no automatic page change
   uint8_t active = 0;
   uint32_t lastRotateMillis = 0;
+
+  // SPEC-5: edge-triggered high-usage jump state
+  uint8_t prevMaxPct[MAX_PROVIDERS] = {0};
+  uint32_t alertHoldUntilMs = 0;
+
+  // SPEC-6: transient (RAM-only, never NVS) host lock/sleep screen-off flag
+  bool hostScreenOff = false;
 };
+
+// Highest usage % among valid rows of a provider (0 if error or stale).
+inline uint8_t providerMaxPct(const ProviderView& v) {
+  if (v.error[0] || v.stale) return 0;
+  float mx = 0.0f;
+  for (uint8_t i = 0; i < v.rowCount; i++) {
+    if (v.rows[i].pct > mx) mx = v.rows[i].pct;
+  }
+  if (mx < 0.0f) return 0;
+  if (mx > 100.0f) return 100;
+  return (uint8_t)(mx + 0.5f);
+}
+
+// 0 = normal, 1 = warning (>= warnPct), 2 = critical (>= critPct).
+inline uint8_t providerAlertLevel(const ProviderView& v, const DisplayConfig& cfg) {
+  uint8_t mx = providerMaxPct(v);
+  if (cfg.critPct > 0 && mx >= cfg.critPct) return 2;
+  if (cfg.warnPct > 0 && mx >= cfg.warnPct) return 1;
+  return 0;
+}
 
 // Current UTC epoch derived from the last host sync, or 0 if never synced.
 inline uint32_t stateNowEpoch(const AppState& st, uint32_t nowMs) {

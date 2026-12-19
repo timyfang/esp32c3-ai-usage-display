@@ -173,5 +173,64 @@ class TestSpec3ErrorTranslation(unittest.TestCase):
             self.assertIn(exp_hint_sub, hint, msg=f"pid={pid} hint={hint}")
 
 
+class TestSpec4PaceProjection(unittest.TestCase):
+    def test_parse_codexbar_pace_reserve_and_runout(self):
+        reserve = bridge.parse_codexbar_pace({
+            "deltaPercent": -18,
+            "expectedUsedPercent": 18,
+            "willLastToReset": True,
+        })
+        self.assertEqual(reserve, {"pd": -18, "pr": False, "pe": 0})
+
+        runout = bridge.parse_codexbar_pace({
+            "deltaPercent": 3,
+            "etaSeconds": 400428,
+            "willLastToReset": False,
+        })
+        self.assertEqual(runout, {"pd": 3, "pr": True, "pe": 400428})
+
+    def test_linear_pace_fallback_for_antigravity(self):
+        # 50% elapsed in a 10080-min weekly window, 75% used -> +25% ahead, will run out
+        now = 1_765_000_000
+        win = 10080
+        half = (win * 60) // 2
+        p = bridge.compute_linear_pace(75.0, now + half, win, now_epoch=now)
+        self.assertIsNotNone(p)
+        self.assertEqual(p["pd"], 25)
+        self.assertTrue(p["pr"])
+        self.assertGreater(p["pe"], 0)
+        self.assertLess(p["pe"], half)
+
+        # 50% elapsed, 20% used -> -30% reserve, lasts to reset
+        p2 = bridge.compute_linear_pace(20.0, now + half, win, now_epoch=now)
+        self.assertEqual(p2, {"pd": -30, "pr": False, "pe": 0})
+
+        # Too early in window (<5% elapsed) -> returns None
+        p3 = bridge.compute_linear_pace(5.0, now + win * 60 - 120, win, now_epoch=now)
+        self.assertIsNone(p3)
+
+
+class TestSpec6MacLockAndDisplaySleep(unittest.TestCase):
+    def test_parse_console_locked(self):
+        self.assertFalse(bridge._parse_console_locked({"IOConsoleLocked": False}))
+        self.assertTrue(bridge._parse_console_locked({"IOConsoleLocked": True}))
+        self.assertFalse(bridge._parse_console_locked({}))
+
+    def test_parse_display_awake_apple_silicon(self):
+        awake_out = (
+            "      Driver ID  Current State  Max State  Current State Description\n"
+            "IOMobileFramebufferShim     1          1  USEABLE\n"
+            "IOMobileFramebufferShim     0          1  OFF\n"
+        )
+        asleep_out = (
+            "      Driver ID  Current State  Max State  Current State Description\n"
+            "IOMobileFramebufferShim     0          1  OFF\n"
+            "IOMobileFramebufferShim     0          1  OFF\n"
+        )
+        self.assertTrue(bridge._parse_display_awake(awake_out))
+        self.assertFalse(bridge._parse_display_awake(asleep_out))
+        self.assertTrue(bridge._parse_display_awake("Internal failure"))
+
+
 if __name__ == "__main__":
     unittest.main()

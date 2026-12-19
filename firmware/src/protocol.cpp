@@ -33,9 +33,13 @@ static float clampPct(float v) {
   return v;
 }
 
-static void parseUsage(JsonDocument& doc, AppState& st, uint32_t nowMs) {
+static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg, uint32_t nowMs) {
+  const bool hadPrev = st.hasData;
   JsonArray arr = doc["providers"].as<JsonArray>();
   uint8_t n = 0;
+  int8_t jumpTarget = -1;
+  uint8_t jumpSeverity = 0;
+
   for (JsonObject p : arr) {
     if (n >= MAX_PROVIDERS) break;
     ProviderView& v = st.providers[n];
@@ -54,9 +58,34 @@ static void parseUsage(JsonDocument& doc, AppState& st, uint32_t nowMs) {
       u.pct = clampPct(row["pct"] | 0.0f);
       u.resetEpoch = row["reset"] | 0UL;
       u.windowMin = row["win"] | 0UL;
+      if (row["pd"].is<int>() || row["pr"].is<bool>() || row["pe"].is<unsigned long>()) {
+        u.hasPace = true;
+        int pd = row["pd"] | 0;
+        if (pd < -100) pd = -100;
+        if (pd > 100) pd = 100;
+        u.paceDelta = (int8_t)pd;
+        u.paceRunout = row["pr"] | false;
+        u.paceEtaSec = row["pe"] | 0UL;
+      }
       r++;
     }
     v.rowCount = r;
+
+    // SPEC-5 (C1): detect newly crossed warn/crit threshold to auto-jump once.
+    uint8_t curMax = providerMaxPct(v);
+    uint8_t prevMax = hadPrev ? st.prevMaxPct[n] : curMax;
+    if (hadPrev && !v.error[0] && !v.stale) {
+      bool crossedCrit = (cfg.critPct > 0 && curMax >= cfg.critPct && prevMax < cfg.critPct);
+      bool crossedWarn = (cfg.warnPct > 0 && curMax >= cfg.warnPct && prevMax < cfg.warnPct);
+      if (crossedCrit && jumpSeverity < 2) {
+        jumpTarget = (int8_t)n;
+        jumpSeverity = 2;
+      } else if (crossedWarn && jumpSeverity < 1) {
+        jumpTarget = (int8_t)n;
+        jumpSeverity = 1;
+      }
+    }
+    st.prevMaxPct[n] = curMax;
     n++;
   }
   st.providerCount = n;
@@ -73,6 +102,14 @@ static void parseUsage(JsonDocument& doc, AppState& st, uint32_t nowMs) {
   st.hasData = true;
   st.lastFrameMillis = nowMs;
   if (st.active >= st.providerCount) st.active = 0;
+
+  if (jumpTarget >= 0 && (uint8_t)jumpTarget < st.providerCount) {
+    st.active = (uint8_t)jumpTarget;
+    st.lastRotateMillis = nowMs;
+    uint32_t holdMs = (uint32_t)st.rotateSec * 2000UL;
+    if (holdMs < 20000UL) holdMs = 20000UL;
+    st.alertHoldUntilMs = nowMs + holdMs;
+  }
 }
 
 static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
@@ -115,6 +152,27 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
       cfg.nightEnd = (uint16_t)e;
     }
   }
+  if (doc["warn_pct"].is<int>()) {
+    int v = doc["warn_pct"];
+    if (v == 0 || (v >= 50 && v <= 99)) {
+      changed |= ((uint8_t)v != cfg.warnPct);
+      cfg.warnPct = (uint8_t)v;
+    }
+  }
+  if (doc["crit_pct"].is<int>()) {
+    int v = doc["crit_pct"];
+    if (v == 0 || (v >= 50 && v <= 100)) {
+      changed |= ((uint8_t)v != cfg.critPct);
+      cfg.critPct = (uint8_t)v;
+    }
+  }
+  if (doc["idle_off_sec"].is<int>()) {
+    int v = doc["idle_off_sec"];
+    if (v < 0) v = 0;
+    if (v > 3600) v = 3600;
+    changed |= ((uint16_t)v != cfg.idleOffSec);
+    cfg.idleOffSec = (uint16_t)v;
+  }
   return changed;
 }
 
@@ -128,6 +186,13 @@ static void parsePing(JsonDocument& doc, AppState& st, uint32_t nowMs) {
   st.lastFrameMillis = nowMs;
 }
 
+static void parseScreen(JsonDocument& doc, AppState& st, uint32_t nowMs) {
+  if (doc["off"].is<bool>()) {
+    st.hostScreenOff = doc["off"];
+  }
+  st.lastFrameMillis = nowMs;
+}
+
 MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cfg,
                    uint32_t nowMs, bool& cfgChanged) {
   cfgChanged = false;
@@ -137,12 +202,16 @@ MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cf
 
   const char* type = doc["type"] | "";
   if (strcmp(type, "usage") == 0) {
-    parseUsage(doc, st, nowMs);
+    parseUsage(doc, st, cfg, nowMs);
     return MsgType::Usage;
   }
   if (strcmp(type, "ping") == 0) {
     parsePing(doc, st, nowMs);
     return MsgType::Ping;
+  }
+  if (strcmp(type, "screen") == 0) {
+    parseScreen(doc, st, nowMs);
+    return MsgType::Screen;
   }
   if (strcmp(type, "config") == 0) {
     cfgChanged = parseConfig(doc, cfg);

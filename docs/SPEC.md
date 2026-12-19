@@ -111,7 +111,7 @@
   - 正常/有餘裕：灰/綠字顯示「餘裕 N%」或「進度正常」。
 
 **驗收標準**：
-- [ ] `SPEC-4.1` 單元測試驗證 CodexBar 實測 JSON（Claude / Codex / Copilot / Antigravity）能正確解析出 `pace_delta`、`pace_eta`、`pace_runout`。
+- [x] `SPEC-4.1` 單元測試驗證 CodexBar 實測 JSON（Claude / Codex / Copilot / Antigravity）能正確解析出 `pace_delta`、`pace_eta`、`pace_runout`。
 - [ ] `SPEC-4.2` 實機 `--screenshot` 驗證有餘裕與提前用完兩種情況在 1/2/3 列版面皆清晰可讀、不與重置時間撞字。
 
 ---

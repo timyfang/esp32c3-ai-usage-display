@@ -123,6 +123,12 @@ static void loadConfig() {
   cfg.nightStart = prefs.getUShort("nst", 0);
   cfg.nightEnd = prefs.getUShort("nen", 0);
   if (cfg.nightStart >= 1440 || cfg.nightEnd >= 1440) cfg.nightStart = cfg.nightEnd = 0;
+  cfg.warnPct = prefs.getUChar("wpct", 80);
+  if (cfg.warnPct > 99) cfg.warnPct = 80;
+  cfg.critPct = prefs.getUChar("cpct", 90);
+  if (cfg.critPct > 100) cfg.critPct = 90;
+  cfg.idleOffSec = prefs.getUShort("idle", 300);
+  if (cfg.idleOffSec > 3600) cfg.idleOffSec = 300;
   prefs.end();
 }
 
@@ -135,6 +141,9 @@ static void saveConfig() {
   prefs.putBool("blhi", cfg.blActiveHigh);
   prefs.putUShort("nst", cfg.nightStart);
   prefs.putUShort("nen", cfg.nightEnd);
+  prefs.putUChar("wpct", cfg.warnPct);
+  prefs.putUChar("cpct", cfg.critPct);
+  prefs.putUShort("idle", cfg.idleOffSec);
   prefs.end();
 }
 
@@ -160,11 +169,13 @@ static void applyDisplayConfig() {
 // ---------------------------------------------------------------------------
 static void printConfigJson() {
   Serial.printf("{\"invert\":%s,\"rotation\":%u,\"swap_rb\":%s,\"brightness\":%u,"
-                "\"bl_active_high\":%s,\"night_start\":%u,\"night_end\":%u}",
+                "\"bl_active_high\":%s,\"night_start\":%u,\"night_end\":%u,"
+                "\"warn_pct\":%u,\"crit_pct\":%u,\"idle_off_sec\":%u}",
                 cfg.invert ? "true" : "false", (unsigned)cfg.rotation,
                 cfg.swapRB ? "true" : "false", (unsigned)cfg.brightness,
                 cfg.blActiveHigh ? "true" : "false", (unsigned)cfg.nightStart,
-                (unsigned)cfg.nightEnd);
+                (unsigned)cfg.nightEnd, (unsigned)cfg.warnPct, (unsigned)cfg.critPct,
+                (unsigned)cfg.idleOffSec);
 }
 
 static void replyHello() {
@@ -242,6 +253,9 @@ static void handleCompleteLine(const char* line, size_t len) {
     case MsgType::Ping:
       Serial.print("{\"type\":\"pong\"}\n");
       break;
+    case MsgType::Screen:
+      Serial.printf("{\"type\":\"screen\",\"off\":%s}\n", st.hostScreenOff ? "true" : "false");
+      break;
     case MsgType::Invalid:
       Serial.print("{\"type\":\"error\",\"message\":\"invalid line\"}\n");
       break;
@@ -292,12 +306,25 @@ static uint64_t computeRenderSig(uint32_t nowMs) {
   return sig;
 }
 
+static uint8_t currentAlertLevel() {
+  if (!st.hasData || st.providerCount == 0) return 0;
+  const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
+  return providerAlertLevel(v, cfg);
+}
+
+static bool computeScreenOff(uint32_t nowMs) {
+  const bool night = inNightWindow(cfg, stateNowEpoch(st, nowMs), st.tzOffsetMin);
+  const bool idleOff = (cfg.idleOffSec > 0 && st.hasData &&
+                        (nowMs - st.lastFrameMillis) >= (uint32_t)cfg.idleOffSec * 1000UL);
+  return night || st.hostScreenOff || idleOff;
+}
+
 static void render(uint32_t nowMs) {
   if (sprOk) {
-    uiDraw(spr, st, nowMs);
+    uiDraw(spr, st, cfg, nowMs);
     spr.pushSprite(0, 0);
   } else {
-    uiDraw(tft, st, nowMs);  // fallback without off-screen buffer (may flicker)
+    uiDraw(tft, st, cfg, nowMs);  // fallback without off-screen buffer (may flicker)
   }
   lastDraw = nowMs;
   lastRenderSig = computeRenderSig(nowMs);
@@ -374,19 +401,38 @@ void loop() {
   g_wasPlugged = plugged;
 
   if (st.hasData && st.providerCount > 1 && st.rotateSec > 0 &&
+      (int32_t)(nowMs - st.alertHoldUntilMs) >= 0 &&
       nowMs - st.lastRotateMillis >= (uint32_t)st.rotateSec * 1000UL) {
     st.active = (uint8_t)((st.active + 1) % st.providerCount);
     st.lastRotateMillis = nowMs;
     dirty = true;
   }
 
-  // Night hours: backlight off and no redraws. The cube keeps counting time
-  // from the last Mac sync, so this works while the Mac is asleep too.
-  const bool night = inNightWindow(cfg, stateNowEpoch(st, nowMs), st.tzOffsetMin);
-  if (night != screenOff) {
-    screenOff = night;
+  // Screen off: night hours, Mac locked/display asleep (E1), or deep-sleep idle timeout.
+  const bool wantOff = computeScreenOff(nowMs);
+  if (wantOff != screenOff) {
+    screenOff = wantOff;
     if (!screenOff) render(nowMs);  // fresh frame before the light comes back
     backlightWrite(screenOff ? 0 : cfg.brightness);
+  }
+
+  // SPEC-5 (C1): gentle backlight breathing on critical (>= critPct) while screen is on.
+  const uint8_t alertLvl = screenOff ? 0 : currentAlertLevel();
+  if (!screenOff) {
+    if (alertLvl >= 2 && cfg.brightness > 0) {
+      // Triangle wave over 2000ms: 0..1000 rising, 1000..2000 falling
+      uint32_t phase = nowMs % 2000UL;
+      uint32_t tri = phase < 1000UL ? phase : (2000UL - phase);  // 0..1000
+      uint32_t lo = (uint32_t)cfg.brightness * 45U / 100U;
+      uint32_t hi = (uint32_t)cfg.brightness * 125U / 100U;
+      if (lo < 10U) lo = 10U;
+      if (hi > 100U) hi = 100U;
+      if (hi < lo) hi = lo;
+      uint8_t bri = (uint8_t)(lo + ((hi - lo) * tri) / 1000UL);
+      backlightWrite(bri);
+    } else {
+      backlightWrite(cfg.brightness);
+    }
   }
 
   // SPEC-1: Self-recover if USB bus reset / host re-appeared and no valid
@@ -413,7 +459,8 @@ void loop() {
 
   if (!screenOff) {
     const uint64_t sig = computeRenderSig(nowMs);
-    if (dirty || sig != lastRenderSig) {
+    const bool animTick = (alertLvl >= 1) && (nowMs - lastDraw >= 65UL);
+    if (dirty || sig != lastRenderSig || animTick) {
       render(nowMs);
     }
   }

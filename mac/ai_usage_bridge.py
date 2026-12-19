@@ -58,8 +58,9 @@ DEFAULT_CONFIG = {
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
     "rotate_seconds": 10,    # page change between providers on the cube, 0 = off
     "stale_grace_polls": 3,  # consecutive failures before showing error screen (SPEC-2 / A2)
+    "sleep_with_mac": True,  # turn cube screen off when Mac locks / display sleeps (SPEC-6 / E1)
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
-    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end
+    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end / warn_pct / crit_pct / idle_off_sec
 }
 
 # --- display strings (zh-TW) begin -----------------------------------------
@@ -121,6 +122,7 @@ CODEXBAR_CANDIDATES = [
 
 KEEPALIVE_SECONDS = 30   # lightweight ping every 30s so the cube knows the Mac is alive
 FULL_SYNC_SECONDS = 600  # periodic safety resend of full usage frame even if unchanged
+LOCK_CHECK_SECONDS = 2   # how often Mac lock / display sleep state is checked (SPEC-6 / E1)
 SCAN_SECONDS = 5
 CODEXBAR_TIMEOUT = 60
 MAX_FRAME_BYTES = 4000   # firmware line buffer is 4096
@@ -273,7 +275,48 @@ def default_window_minutes(pid, index):
     return 43200  # copilot / cursor: monthly
 
 
-def window_to_row(pid, label, w, index):
+def compute_linear_pace(pct, reset_epoch, window_min, now_epoch=None):
+    """Estimates linear pace (pd, pr, pe) when CodexBar omits `pace` (e.g. Antigravity)."""
+    now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if not reset_epoch or not window_min or window_min <= 0 or pct <= 0.0:
+        return None
+    total_sec = int(window_min) * 60
+    rem_sec = int(reset_epoch) - now
+    if rem_sec <= 0 or rem_sec >= total_sec:
+        return None
+    elapsed_sec = total_sec - rem_sec
+    if elapsed_sec < max(60, int(total_sec * 0.05)):
+        return None  # too early in the window for a meaningful rate projection
+    expected_pct = (elapsed_sec / float(total_sec)) * 100.0
+    delta = max(-100, min(100, int(round(pct - expected_pct))))
+    if pct >= 100.0:
+        return {"pd": delta, "pr": True, "pe": 0}
+    rate = pct / float(elapsed_sec)
+    eta = int(round((100.0 - pct) / rate))
+    runout = eta < rem_sec
+    return {"pd": delta, "pr": runout, "pe": eta if runout else 0}
+
+
+def parse_codexbar_pace(pace_obj):
+    """Extracts compact (pd, pr, pe) from a CodexBar `pace.<window>` dict."""
+    if not isinstance(pace_obj, dict):
+        return None
+    if "deltaPercent" not in pace_obj and "willLastToReset" not in pace_obj:
+        return None
+    try:
+        delta = max(-100, min(100, int(round(float(pace_obj.get("deltaPercent") or 0)))))
+    except (TypeError, ValueError):
+        delta = 0
+    will_last = pace_obj.get("willLastToReset")
+    runout = (will_last is False)
+    try:
+        eta = max(0, int(round(float(pace_obj.get("etaSeconds") or 0))))
+    except (TypeError, ValueError):
+        eta = 0
+    return {"pd": delta, "pr": runout, "pe": eta if runout else 0}
+
+
+def window_to_row(pid, label, w, index, pace_obj=None, now_epoch=None):
     if not isinstance(w, dict) or "usedPercent" not in w:
         return None
     try:
@@ -283,12 +326,20 @@ def window_to_row(pid, label, w, index):
     win = w.get("windowMinutes")
     if not isinstance(win, int) or win <= 0:
         win = default_window_minutes(pid, index)
-    return {
+    pct_clamped = round(max(0.0, min(100.0, pct)), 1)
+    reset_ep = parse_iso(w.get("resetsAt"))
+    row = {
         "label": clean_text(label, 47),
-        "pct": round(max(0.0, min(100.0, pct)), 1),
-        "reset": parse_iso(w.get("resetsAt")),
+        "pct": pct_clamped,
+        "reset": reset_ep,
         "win": win,
     }
+    pace = parse_codexbar_pace(pace_obj)
+    if pace is None:
+        pace = compute_linear_pace(pct_clamped, reset_ep, win, now_epoch=now_epoch)
+    if pace is not None:
+        row.update(pace)
+    return row
 
 
 def translate_error(pid, raw_error, diagnostic=""):
@@ -416,6 +467,7 @@ def fetch_provider(codexbar, pid):
         return entry
 
     usage = item.get("usage") or {}
+    pace_map = item.get("pace") if isinstance(item.get("pace"), dict) else {}
     rows = []
     windows = [x for x in usage.get("extraRateWindows") or [] if isinstance(x, dict)]
     # CodexBar's offline fallback reports 0 % with "usageKnown": false: not a real reading.
@@ -428,7 +480,7 @@ def fetch_provider(codexbar, pid):
                 rows.append(r)
     else:
         for i, key in enumerate(("primary", "secondary", "tertiary")):
-            r = window_to_row(pid, titles[i], usage.get(key), i)
+            r = window_to_row(pid, titles[i], usage.get(key), i, pace_obj=pace_map.get(key))
             if r:
                 rows.append(r)
     if not rows:
@@ -465,17 +517,17 @@ def demo_providers():
     g = PROVIDERS["codex"][1]
     p = PROVIDERS["copilot"][1]
     return [
-        {"name": "Claude", "updated": now - 60, "error": "", "rows": [
-            {"label": c[0], "pct": 37.0, "reset": now + 2 * 3600 + 13 * 60, "win": 300},
-            {"label": c[1], "pct": 62.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080},
-            {"label": c[2], "pct": 91.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080},
+        {"name": "Claude", "updated": now - 60, "error": "", "hint": "", "stale": False, "rows": [
+            {"label": c[0], "pct": 37.0, "reset": now + 2 * 3600 + 13 * 60, "win": 300, "pd": -18, "pr": False, "pe": 0},
+            {"label": c[1], "pct": 62.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080, "pd": 8, "pr": True, "pe": 2 * 86400 + 5 * 3600},
+            {"label": c[2], "pct": 91.0, "reset": now + 3 * 86400 + 4 * 3600, "win": 10080, "pd": 37, "pr": True, "pe": 9 * 3600 + 30 * 60},
         ]},
-        {"name": "ChatGPT", "updated": now - 30, "error": "", "rows": [
-            {"label": g[0], "pct": 12.0, "reset": now + 4 * 3600 + 5 * 60, "win": 300},
-            {"label": g[1], "pct": 48.0, "reset": now + 5 * 86400, "win": 10080},
+        {"name": "ChatGPT", "updated": now - 30, "error": "", "hint": "", "stale": False, "rows": [
+            {"label": g[0], "pct": 12.0, "reset": now + 4 * 3600 + 5 * 60, "win": 300, "pd": -31, "pr": False, "pe": 0},
+            {"label": g[1], "pct": 48.0, "reset": now + 5 * 86400, "win": 10080, "pd": -2, "pr": False, "pe": 0},
         ]},
-        {"name": "Copilot", "updated": now - 120, "error": "", "rows": [
-            {"label": p[1], "pct": 23.0, "reset": now + 12 * 86400 + 6 * 3600, "win": 43200},
+        {"name": "Copilot", "updated": now - 120, "error": "", "hint": "", "stale": False, "rows": [
+            {"label": p[1], "pct": 23.0, "reset": now + 12 * 86400 + 6 * 3600, "win": 43200, "pd": -36, "pr": False, "pe": 0},
         ]},
     ]
 
@@ -511,6 +563,58 @@ def build_frame(providers, rotate_seconds):
         frame["providers"] = frame["providers"][:-1]
         text = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
     return frame
+
+
+# ---------------------------------------------------------------------------
+# macOS lock & display sleep detection (SPEC-6 / E1, standard library only)
+# ---------------------------------------------------------------------------
+def _parse_console_locked(plist_obj):
+    if isinstance(plist_obj, dict):
+        return bool(plist_obj.get("IOConsoleLocked", False))
+    return False
+
+
+def _parse_display_awake(pmset_text):
+    """Parses `pmset -g powerstate IOMobileFramebufferShim` (or IODisplayWrangler).
+    Returns True if any display is awake (or unknown/fail-open), False if all are state 0."""
+    states = []
+    for line in (pmset_text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ("IOMobileFramebufferShim", "IODisplayWrangler"):
+            try:
+                states.append(int(parts[1]))
+            except ValueError:
+                pass
+    if not states:
+        return True
+    return any(s > 0 for s in states)
+
+
+def is_mac_locked_or_asleep():
+    """Returns True when the Mac console is locked or all displays are powered off."""
+    try:
+        raw = subprocess.check_output(
+            ["ioreg", "-n", "Root", "-d1", "-a"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        if _parse_console_locked(plistlib.loads(raw)):
+            return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    for driver in ("IOMobileFramebufferShim", "IODisplayWrangler"):
+        try:
+            out = subprocess.check_output(
+                ["pmset", "-g", "powerstate", driver],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).decode("utf-8", "replace")
+            if driver in out:
+                return not _parse_display_awake(out)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1106,9 @@ def cmd_run(cfg, demo):
     last_send = 0.0
     last_full_send = 0.0
     last_sent_sig = None
+    last_lock_check = 0.0
+    mac_sleeping = False
+    sent_screen_off = None
     last_scan = 0.0
     last_reason = None
     no_reply_streak = 0
@@ -1034,6 +1141,7 @@ def cmd_run(cfg, demo):
                     last_send = 0.0
                     last_full_send = 0.0
                     last_sent_sig = None
+                    sent_screen_off = None
                 else:
                     if info != last_reason:
                         last_reason = info
@@ -1056,10 +1164,27 @@ def cmd_run(cfg, demo):
                     sent_display = dict(cfg["display"])
                     log("已套用顯示設定 %s" % json.dumps(sent_display))
 
+                # SPEC-6 (E1): mirror Mac lock / display sleep state via RAM-only screen message.
+                if cfg.get("sleep_with_mac", True) and now - last_lock_check >= LOCK_CHECK_SECONDS:
+                    last_lock_check = now
+                    mac_sleeping = is_mac_locked_or_asleep()
+                elif not cfg.get("sleep_with_mac", True):
+                    mac_sleeping = False
+
+                if mac_sleeping != sent_screen_off:
+                    cube.send({"type": "screen", "off": mac_sleeping})
+                    sent_screen_off = mac_sleeping
+                    log("Mac %s，方塊螢幕%s" % (
+                        "已鎖定／螢幕關閉" if mac_sleeping else "已喚醒",
+                        "關閉" if mac_sleeping else "開啟",
+                    ))
+
                 if demo:
                     if providers is None or now - last_full_send >= KEEPALIVE_SECONDS:
                         providers = demo_providers()
-                elif providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"])):
+                elif (not mac_sleeping) and (
+                    providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"]))
+                ):
                     codexbar = codexbar or find_codexbar()
                     last_poll = now
                     if codexbar:
@@ -1073,7 +1198,9 @@ def cmd_run(cfg, demo):
 
                 if providers:
                     sig = frame_signature(providers, cfg["rotate_seconds"])
-                    need_full = (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
+                    need_full = (not mac_sleeping) and (
+                        (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
+                    )
                     if need_full:
                         cube.send(build_frame(providers, cfg["rotate_seconds"]))
                         last_sent_sig = sig
@@ -1153,6 +1280,32 @@ def on_off(v):
     raise argparse.ArgumentTypeError("請用 on 或 off")
 
 
+def idle_off_val(v):
+    v = v.strip().lower()
+    if v in ("off", "0", "false", "no"):
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("請輸入秒數（60–3600）或 off")
+    if n < 60 or n > 3600:
+        raise argparse.ArgumentTypeError("範圍為 60–3600 秒，或 off")
+    return n
+
+
+def pct_threshold(v):
+    v = v.strip().lower()
+    if v in ("off", "0", "false", "no"):
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("請輸入百分比（50–100）或 off")
+    if n < 50 or n > 100:
+        raise argparse.ArgumentTypeError("門檻範圍為 50–100，或 off")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description="SD2 AI Usage bridge：CodexBar -> USB -> SD2 方塊")
     ap.add_argument("--check", action="store_true", help="檢查 CodexBar 與方塊")
@@ -1161,8 +1314,10 @@ def main():
     ap.add_argument("--providers", help="逗號分隔：" + ",".join(PROVIDERS))
     ap.add_argument("--rotate-seconds", type=int, help="多個服務時每頁停留秒數，0 = 不換頁")
     ap.add_argument("--poll-seconds", type=int, help="多久向 CodexBar 讀一次（秒，最少 60）")
+    ap.add_argument("--sleep-with-mac", type=on_off, metavar="on|off",
+                    help="Mac 鎖定或關閉螢幕時同步關閉方塊螢幕（搭配 --save）")
     ap.add_argument("--port", help="指定序列埠，或 auto")
-    ap.add_argument("--save", action="store_true", help="把 --providers/--rotate-seconds/--poll-seconds/--port 存進設定檔")
+    ap.add_argument("--save", action="store_true", help="把 --providers/--rotate-seconds/--poll-seconds/--sleep-with-mac/--port 存進設定檔")
     ap.add_argument("--invert", type=on_off, metavar="on|off", help="顏色反相")
     ap.add_argument("--swap-rb", type=on_off, metavar="on|off", help="紅藍互換")
     ap.add_argument("--rotation", type=int, choices=[0, 1, 2, 3], help="畫面旋轉 0-3")
@@ -1170,6 +1325,12 @@ def main():
     ap.add_argument("--bl-active-high", type=on_off, metavar="on|off", help="背光極性（畫面全黑時才需要）")
     ap.add_argument("--night", type=night_range, metavar="HH:MM-HH:MM|off",
                     help="每天關螢幕的時段（當地時間），例如 23:00-07:00；off = 不關")
+    ap.add_argument("--warn-pct", type=pct_threshold, metavar="50-99|off",
+                    help="橘框警告門檻 %%（預設 80，off 關閉）")
+    ap.add_argument("--crit-pct", type=pct_threshold, metavar="50-100|off",
+                    help="紅框閃爍＋背光呼吸門檻 %%（預設 90，off 關閉）")
+    ap.add_argument("--idle-off", type=idle_off_val, metavar="SECONDS|off",
+                    help="Mac 斷訊多久後自動關方塊螢幕（預設 300 秒，off 關閉）")
     ap.add_argument("--screenshot", metavar="FILE.png", help="把方塊目前的畫面存成 PNG")
     ap.add_argument("--all-pages", action="store_true",
                     help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
@@ -1197,12 +1358,14 @@ def main():
         cfg["rotate_seconds"] = max(0, args.rotate_seconds)
     if args.poll_seconds is not None:
         cfg["poll_seconds"] = max(60, args.poll_seconds)
+    if args.sleep_with_mac is not None:
+        cfg["sleep_with_mac"] = args.sleep_with_mac
     if args.port:
         cfg["port"] = args.port
     if args.save:
         save_config(cfg)
         print("已存入 %s：%s" % (CONFIG_PATH, json.dumps(
-            {k: cfg[k] for k in ("providers", "rotate_seconds", "poll_seconds", "port")},
+            {k: cfg[k] for k in ("providers", "rotate_seconds", "poll_seconds", "sleep_with_mac", "port")},
             ensure_ascii=False)))
         return 0
 
@@ -1219,6 +1382,12 @@ def main():
         changes["bl_active_high"] = args.bl_active_high
     if args.night is not None:
         changes["night_start"], changes["night_end"] = args.night
+    if args.warn_pct is not None:
+        changes["warn_pct"] = min(99, args.warn_pct)
+    if args.crit_pct is not None:
+        changes["crit_pct"] = args.crit_pct
+    if args.idle_off is not None:
+        changes["idle_off_sec"] = args.idle_off
     if changes:
         return cmd_display(cfg, changes)
 

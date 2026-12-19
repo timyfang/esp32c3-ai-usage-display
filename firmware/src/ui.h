@@ -7,4 +7,4 @@
 void uiSetSwapRB(bool swap);
 
 // Draws the full 240x240 screen into `g` (a sprite, or the TFT itself).
-void uiDraw(TFT_eSPI& g, const AppState& st, uint32_t nowMs);
+void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t nowMs);
