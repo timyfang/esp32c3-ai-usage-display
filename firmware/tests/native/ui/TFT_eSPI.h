@@ -1,0 +1,88 @@
+#pragma once
+// Host-only text probe for TFT_eSPI's smooth VLW fonts. No SPI, shapes or backlight.
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+#define DEG_TO_RAD 0.017453292519943295
+enum { L_BASELINE, C_BASELINE, R_BASELINE };
+
+struct TFT_eSPI {
+  struct Glyph {
+    int h, w, advance, dy, dx;
+    const uint8_t* alpha;
+  };
+  std::unordered_map<int, Glyph> font;
+  int datum = L_BASELINE;
+  bool ink[240][240]{};
+  int clipped = 0, overlap = 0, missing = 0;
+  std::string text;
+
+  // VLW fields are signed, big-endian 32-bit integers.
+  static int field(const uint8_t* p) {
+    return int32_t((uint32_t(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+  }
+  void loadFont(const uint8_t* p) {
+    font.clear();
+    const uint8_t* end = p + 24 + 28 * field(p);
+    const uint8_t* bitmap = end;
+    for (p += 24; p < end; p += 28) {
+      Glyph g{field(p+4), field(p+8), field(p+12), field(p+16), field(p+20), bitmap};
+      font[field(p)] = g;
+      bitmap += g.h * g.w;
+    }
+  }
+  static int decode(const char*& s) {
+    int c = uint8_t(*s++);
+    if (c < 128) return c;
+    int n = c >= 240 ? 3 : c >= 224 ? 2 : 1;
+    c &= 63 >> n;
+    while (n-- && *s) c = (c << 6) | (*s++ & 63);
+    return c;
+  }
+  int textWidth(const char* s) const {
+    int w = 0;
+    while (*s) {
+      const auto it = font.find(decode(s));
+      if (it == font.end()) continue;
+      const Glyph& g = it->second;
+      if (!w && g.dx < 0) w -= g.dx;
+      w += *s ? g.advance : g.dx + g.w;
+    }
+    return w;
+  }
+  void setTextDatum(int d) { datum = d; }
+  void drawString(const char* s, int x, int y) {
+    int width = textWidth(s);
+    x -= datum == C_BASELINE ? width / 2 : datum == R_BASELINE ? width : 0;
+    while (*s) {
+      const char* start = s;
+      int c = decode(s);
+      if (c != 0x2009 && c != ' ') text.append(start, s);
+      auto it = font.find(c);
+      if (it == font.end()) { ++missing; continue; }
+      const Glyph& g = it->second;
+      for (int j = 0; j < g.h; ++j) {
+        for (int i = 0; i < g.w; ++i) {
+          if (g.alpha[j * g.w + i] < 64) continue;  // ignore faint antialiasing
+          int col = x + g.dx + i, row = y - g.dy + j;
+          if (col < 0 || col >= 240 || row < 0 || row >= 240) { ++clipped; continue; }
+          if (ink[row][col]) ++overlap;
+          ink[row][col] = true;
+        }
+      }
+      x += g.advance;
+    }
+    text += '|';
+  }
+  void unloadFont() { font.clear(); }
+  void setTextColor(int, int) {}
+  void setTextWrap(bool, bool) {}
+  template<class... A> void drawFastHLine(A...) {}
+  template<class... A> void drawRect(A...) {}
+  template<class... A> void drawRoundRect(A...) {}
+  template<class... A> void drawSmoothArc(A...) {}
+  template<class... A> void fillRect(A...) {}
+  template<class... A> void fillSmoothCircle(A...) {}
+  template<class... A> void fillSmoothRoundRect(A...) {}
+};

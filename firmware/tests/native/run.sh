@@ -14,4 +14,8 @@ status=0
 for test in idle bus-reset heartbeat night lock threshold long-uptime; do
   "$tmp/power" "$test" || status=1
 done
+"${CXX:-c++}" -std=c++17 -Wall -Wextra \
+  -I"$here/ui" -I"$fw/src" -I"$fw/.pio/libdeps/sd2_c3/ArduinoJson/src" \
+  "$here/ui/test_ui.cpp" "$fw/src/ui.cpp" "$fw/src/protocol.cpp" -o "$tmp/ui"
+"$tmp/ui" || status=1
 exit "$status"

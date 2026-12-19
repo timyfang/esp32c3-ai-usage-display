@@ -188,7 +188,20 @@ static const char* shortProviderName(const char* name) {
   return name;
 }
 
+static int displayPct(float pct) {
+  // Reserve the fully exhausted reading for actual 100% usage.
+  return pct >= 99.5f && pct < 100.0f ? 99 : (int)(pct + 0.5f);
+}
+
+static uint32_t sampleAge(const ProviderView& v, uint32_t now) {
+  return v.updatedEpoch > 0 && now > v.updatedEpoch ? now - v.updatedEpoch : 0;
+}
+
 static void shortRowLabel(char* out, size_t len, const char* label) {
+  if (strstr(label, "進階")) { snprintf(out, len, "進階"); return; }
+  if (strstr(label, "方案")) { snprintf(out, len, "方案"); return; }
+  if (strstr(label, "Auto")) { snprintf(out, len, "Auto"); return; }
+  if (strstr(label, "API"))  { snprintf(out, len, "API"); return; }
   if (strstr(label, "Gemini") && strstr(label, "5"))      { snprintf(out, len, "G 5h"); return; }
   if (strstr(label, "Gemini") && strstr(label, "週"))     { snprintf(out, len, "G 週"); return; }
   if (strstr(label, "Claude/GPT") && strstr(label, "5"))  { snprintf(out, len, "3P 5h"); return; }
@@ -245,18 +258,19 @@ static void formatResetClock(char* out, size_t len, uint32_t resetEpoch, uint32_
   else                snprintf(out, len, "%s %02d:%02d", WD[(rd + 4) % 7], hh, mm);  // day 0 = Thu
 }
 
-static void formatPace(char* out, size_t len, const UsageRow& row, uint32_t elapsedSinceSyncSec,
+static void formatPace(char* out, size_t len, const UsageRow& row, uint32_t sampleAgeSec,
                        uint16_t& outCol) {
   out[0] = '\0';
   outCol = COL_DIM;
   if (!row.hasPace) return;
   if (row.paceRunout) {
     outCol = row.pct >= 90.0f ? COL_RED : COL_ORANGE;
-    if (row.pct >= 99.5f) {
+    if (row.pct >= 100.0f) {
       snprintf(out, len, "額度已用盡");
       return;
     }
-    long eta = (long)row.paceEtaSec - (long)elapsedSinceSyncSec;
+    if (!row.paceEtaSec) return;
+    long eta = (long)row.paceEtaSec - (long)sampleAgeSec;
     if (eta < 60) eta = 60;
     long d = eta / 86400;
     long h = (eta % 86400) / 3600;
@@ -329,7 +343,7 @@ static void drawBar(TFT_eSPI& g, int x, int y, int w, int h, const UsageRow& row
 static void drawPercentRight(TFT_eSPI& g, Font numFont, Font pctFont, int rightX, int baseY,
                              float pct, uint16_t bg) {
   char num[8];
-  snprintf(num, sizeof(num), "%d", (int)(pct + 0.5f));
+  snprintf(num, sizeof(num), "%d", displayPct(pct));
   int pw = textW(g, pctFont, "%");
   text(g, numFont, R_BASELINE, COL_TEXT, bg, num, rightX - pw - 2, baseY);
   text(g, pctFont, L_BASELINE, COL_MUTED, bg, "%", rightX - pw, baseY);
@@ -337,52 +351,50 @@ static void drawPercentRight(TFT_eSPI& g, Font numFont, Font pctFont, int rightX
 
 // Countdown on the left, pace (or reset clock fallback) on the right.
 static void drawResetLine(TFT_eSPI& g, int x, int rightX, int baseY, const UsageRow& row,
-                          uint32_t now, int32_t tz, uint32_t syncAgeSec, uint16_t bg) {
+                          uint32_t now, int32_t tz, uint32_t sampleAgeSec, bool compact) {
   char cd[48];
   char rightTxt[40] = "";
   uint16_t rightCol = COL_DIM;
   formatCountdown(cd, sizeof(cd), row.resetEpoch, now);
   if (row.hasPace) {
-    formatPace(rightTxt, sizeof(rightTxt), row, syncAgeSec, rightCol);
+    formatPace(rightTxt, sizeof(rightTxt), row, sampleAgeSec, rightCol);
   } else {
     formatResetClock(rightTxt, sizeof(rightTxt), row.resetEpoch, now, tz);
   }
-  if (cd[0]) text(g, F_SMALL, L_BASELINE, COL_MUTED, bg, cd, x, baseY);
-  if (rightTxt[0] && textW(g, F_SMALL, cd) + 8 + textW(g, F_SMALL, rightTxt) <= rightX - x) {
-    text(g, F_SMALL, R_BASELINE, rightCol, bg, rightTxt, rightX, baseY);
+  Font font = compact ? F_TINY : F_SMALL;
+  if (rightTxt[0] && textW(g, font, cd) + 8 + textW(g, font, rightTxt) > rightX - x) {
+    font = F_TINY;
+    formatShortCountdown(cd, sizeof(cd), row.resetEpoch, now);
+  }
+  if (cd[0]) text(g, font, L_BASELINE, COL_MUTED, COL_BG, cd, x, baseY);
+  if (rightTxt[0]) {
+    text(g, font, R_BASELINE, rightCol, COL_BG, rightTxt, rightX, baseY);
   }
 }
 
 static void drawRow(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint32_t now,
-                    int32_t tz, uint32_t syncAgeSec, bool roomy) {
+                    int32_t tz, uint32_t sampleAgeSec, bool roomy) {
   const int right = x + w;
   if (roomy) {  // two rows, 86 px apart: label + number, bar, countdown + pace/reset
     text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 22);
     drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 26, row.pct, COL_BG);
     drawBar(g, x, y0 + 36, w, 10, row, now, COL_BG);
-    drawResetLine(g, x, right, y0 + 68, row, now, tz, syncAgeSec, COL_BG);
-  } else {      // three rows, 57 px apart: label over pace/countdown, number beside them, bar below
-    char sub[56] = "";
-    uint16_t subCol = COL_DIM;
-    if (row.hasPace && row.paceRunout) {
-      formatPace(sub, sizeof(sub), row, syncAgeSec, subCol);
-    } else {
-      formatCountdown(sub, sizeof(sub), row.resetEpoch, now);
-    }
-    text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 14);
-    if (sub[0]) text(g, F_SMALL, L_BASELINE, subCol, COL_BG, sub, x, y0 + 33);
-    drawPercentRight(g, F_NUM, F_LABEL, right, y0 + 30, row.pct, COL_BG);
+    drawResetLine(g, x, right, y0 + 68, row, now, tz, sampleAgeSec, false);
+  } else {  // Reserve the full second line for the countdown and projection.
+    text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 17);
+    drawPercentRight(g, F_TITLE, F_TINY, right, y0 + 18, row.pct, COL_BG);
+    drawResetLine(g, x, right, y0 + 35, row, now, tz, sampleAgeSec, true);
     drawBar(g, x, y0 + 42, w, 6, row, now, COL_BG);
   }
 }
 
 static void drawRow4(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint32_t now,
-                     uint32_t syncAgeSec) {
+                     uint32_t sampleAgeSec) {
   const int right = x + w;
   char sub[48] = "";
   uint16_t subCol = COL_DIM;
   if (row.hasPace && row.paceRunout) {
-    formatPace(sub, sizeof(sub), row, syncAgeSec, subCol);
+    formatPace(sub, sizeof(sub), row, sampleAgeSec, subCol);
   } else {
     formatShortCountdown(sub, sizeof(sub), row.resetEpoch, now);
   }
@@ -394,7 +406,7 @@ static void drawRow4(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uin
 
 // One quota: ring gauge with the number in the middle.
 static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
-                     uint32_t syncAgeSec) {
+                     uint32_t sampleAgeSec) {
   const int cx = W / 2;
   const int cy = 110;
   const int r = 60;
@@ -419,7 +431,7 @@ static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
   }
 
   char num[8];
-  snprintf(num, sizeof(num), "%d", (int)(row.pct + 0.5f));
+  snprintf(num, sizeof(num), "%d", displayPct(row.pct));
   int nw = textW(g, F_NUM_XL, num);
   int pw = textW(g, F_TITLE, "%");
   int x0 = cx - (nw + 2 + pw) / 2;
@@ -430,7 +442,7 @@ static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
   char pace[40] = "";
   uint16_t paceCol = COL_DIM;
   if (row.hasPace) {
-    formatPace(pace, sizeof(pace), row, syncAgeSec, paceCol);
+    formatPace(pace, sizeof(pace), row, sampleAgeSec, paceCol);
   }
 
   char cd[48];
@@ -670,23 +682,23 @@ static uint8_t topRowIndex(const ProviderView& v) {
 }
 
 static void drawClassicContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, int32_t tz,
-                               uint32_t syncAgeSec) {
+                               uint32_t sampleAgeSec) {
   if (v.rowCount == 0) {
     text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
   } else if (v.rowCount == 1) {
-    drawRing(g, v.rows[0], now, tz, syncAgeSec);
+    drawRing(g, v.rows[0], now, tz, sampleAgeSec);
   } else if (v.rowCount == 2) {
     for (uint8_t i = 0; i < 2; i++) {
-      drawRow(g, PAD, CONTENT_W, 44 + i * 86, v.rows[i], now, tz, syncAgeSec, true);
+      drawRow(g, PAD, CONTENT_W, 44 + i * 86, v.rows[i], now, tz, sampleAgeSec, true);
     }
     g.drawFastHLine(PAD, 126, CONTENT_W, C(COL_LINE));
   } else if (v.rowCount == 3) {
     for (uint8_t i = 0; i < 3; i++) {
-      drawRow(g, PAD, CONTENT_W, 42 + i * 57, v.rows[i], now, tz, syncAgeSec, false);
+      drawRow(g, PAD, CONTENT_W, 42 + i * 57, v.rows[i], now, tz, sampleAgeSec, false);
     }
   } else {
     for (uint8_t i = 0; i < v.rowCount && i < 4; i++) {
-      drawRow4(g, PAD, CONTENT_W, 40 + i * 43, v.rows[i], now, syncAgeSec);
+      drawRow4(g, PAD, CONTENT_W, 40 + i * 43, v.rows[i], now, sampleAgeSec);
     }
   }
 }
@@ -713,11 +725,11 @@ static void drawMiniArc(TFT_eSPI& g, int cx, int cy, int r, int ir, const UsageR
 }
 
 static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, int32_t tz,
-                             uint32_t syncAgeSec) {
+                             uint32_t sampleAgeSec) {
   if (v.rowCount == 0) {
     text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
   } else if (v.rowCount == 1) {
-    drawRing(g, v.rows[0], now, tz, syncAgeSec);
+    drawRing(g, v.rows[0], now, tz, sampleAgeSec);
   } else if (v.rowCount == 2) {
     for (uint8_t i = 0; i < 2; i++) {
       const UsageRow& r = v.rows[i];
@@ -726,7 +738,7 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
       drawMiniArc(g, cx, cy, 45, 36, r, now);
 
       char num[8];
-      snprintf(num, sizeof(num), "%d", (int)(r.pct + 0.5f));
+      snprintf(num, sizeof(num), "%d", displayPct(r.pct));
       int nw = textW(g, F_NUM, num);
       int pw = textW(g, F_TINY, "%");
       int x0 = cx - (nw + 1 + pw) / 2;
@@ -739,7 +751,7 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
 
       char pace[32] = "";
       uint16_t paceCol = COL_DIM;
-      if (r.hasPace) formatPace(pace, sizeof(pace), r, syncAgeSec, paceCol);
+      if (r.hasPace) formatPace(pace, sizeof(pace), r, sampleAgeSec, paceCol);
       char cd[28] = "";
       formatShortCountdown(cd, sizeof(cd), r.resetEpoch, now);
       if (pace[0]) {
@@ -757,7 +769,7 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
       int cy = (i < 2) ? 84 : 168;
       drawMiniArc(g, cx, cy, 31, 24, r, now);
       char num[12];
-      snprintf(num, sizeof(num), "%d%%", (int)(r.pct + 0.5f));
+      snprintf(num, sizeof(num), "%d%%", displayPct(r.pct));
       text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, num, cx, cy + 5);
       char sl[20];
       shortRowLabel(sl, sizeof(sl), r.label);
@@ -766,7 +778,7 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
   }
 }
 
-static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uint32_t syncAgeSec) {
+static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uint32_t sampleAgeSec) {
   if (v.rowCount == 0) {
     text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
     return;
@@ -775,7 +787,7 @@ static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uin
   text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, top.label, W / 2, 66);
 
   char num[8];
-  snprintf(num, sizeof(num), "%d", (int)(top.pct + 0.5f));
+  snprintf(num, sizeof(num), "%d", displayPct(top.pct));
   int nw = textW(g, F_NUM_60, num);
   int pw = textW(g, F_TITLE, "%");
   int x0 = W / 2 - (nw + 3 + pw) / 2;
@@ -786,7 +798,7 @@ static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uin
 
   char pace[40] = "";
   uint16_t paceCol = COL_DIM;
-  if (top.hasPace) formatPace(pace, sizeof(pace), top, syncAgeSec, paceCol);
+  if (top.hasPace) formatPace(pace, sizeof(pace), top, sampleAgeSec, paceCol);
   char cd[48] = "";
   formatCountdown(cd, sizeof(cd), top.resetEpoch, now);
   if (pace[0]) {
@@ -798,7 +810,7 @@ static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uin
 }
 
 static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg,
-                              uint32_t nowMs, uint32_t now, uint32_t syncAgeSec) {
+                              uint32_t nowMs, uint32_t now) {
   // Compact header
   text(g, F_LABEL, L_BASELINE, COL_TEXT, COL_BG, "AI 總覽", PAD, 23);
   char clock[8] = "--:--";
@@ -840,12 +852,15 @@ static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConf
       const UsageRow& top = v.rows[ti];
       char sl[20];
       shortRowLabel(sl, sizeof(sl), top.label);
-      text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, sl, x + 9, y + 43);
 
       char num[8];
-      snprintf(num, sizeof(num), "%d", (int)(top.pct + 0.5f));
+      snprintf(num, sizeof(num), "%d", displayPct(top.pct));
       int pw = textW(g, F_TINY, "%");
-      Font nf = (top.pct >= 99.5f) ? F_TITLE : F_NUM;
+      Font nf = (top.pct >= 100.0f) ? F_TITLE : F_NUM;
+      const int labelSpace = cw - 22 - pw - textW(g, nf, num);
+      if (textW(g, F_TINY, sl) <= labelSpace) {
+        text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, sl, x + 9, y + 43);
+      }
       text(g, nf, R_BASELINE, levelColor(top.pct), COL_CARD, num, x + cw - 8 - pw - 1, y + 46);
       text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, "%", x + cw - 8 - pw, y + 46);
 
@@ -853,7 +868,14 @@ static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConf
         drawBar(g, x + 9, y + 58, cw - 18, 7, v.rows[0], now, COL_CARD);
         char pace[32] = "";
         uint16_t paceCol = COL_DIM;
-        if (v.rows[0].hasPace) formatPace(pace, sizeof(pace), v.rows[0], syncAgeSec, paceCol);
+        if (top.hasPace) formatPace(pace, sizeof(pace), top, sampleAge(v, now), paceCol);
+        if (textW(g, F_TINY, pace) > cw - 18) {
+          // The narrow cards can fit "23時54分用完" without the prefix and spaces.
+          char* dst = pace;
+          const char* src = startsWithNoCase(pace, "約 ") ? pace + strlen("約 ") : pace;
+          for (; *src; ++src) if (*src != ' ') *dst++ = *src;
+          *dst = '\0';
+        }
         if (pace[0]) text(g, F_TINY, L_BASELINE, paceCol, COL_CARD, pace, x + 9, y + 78);
       } else {
         // Show primary row + highest secondary/other row as two crisp mini bars
@@ -871,8 +893,7 @@ static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConf
   drawFooter(g, st, cfg, nullptr, nowMs, now);
 }
 
-static void drawClockView(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg,
-                          uint32_t nowMs, uint32_t now) {
+static void drawClockView(TFT_eSPI& g, const AppState& st, uint32_t nowMs, uint32_t now) {
   bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
   bool anyStale = false;
   for (uint8_t i = 0; i < st.providerCount; i++) {
@@ -920,7 +941,7 @@ static void drawClockView(TFT_eSPI& g, const AppState& st, const DisplayConfig& 
       const UsageRow& top = v.rows[topRowIndex(v)];
       drawBar(g, 84, y - 8, 102, 7, top, now, COL_BG);
       char pctStr[8];
-      snprintf(pctStr, sizeof(pctStr), "%d%%", (int)(top.pct + 0.5f));
+      snprintf(pctStr, sizeof(pctStr), "%d%%", displayPct(top.pct));
       text(g, F_TINY, R_BASELINE, levelColor(top.pct), COL_BG, pctStr, W - 12, y);
     }
     g_staleDim = false;
@@ -946,15 +967,14 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
   }
 
   const uint32_t now = stateNowEpoch(st, nowMs);
-  const uint32_t syncAgeSec = st.syncEpoch > 0 ? (nowMs - st.syncMillis) / 1000UL : 0;
 
   if (cfg.style == STYLE_CLOCK) {
-    drawClockView(g, st, cfg, nowMs, now);
+    drawClockView(g, st, nowMs, now);
     drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
     return;
   }
   if (cfg.style == STYLE_DASHBOARD || (cfg.style == STYLE_MIX && st.active == 0)) {
-    drawDashboardView(g, st, cfg, nowMs, now, syncAgeSec);
+    drawDashboardView(g, st, cfg, nowMs, now);
     drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
     return;
   }
@@ -962,6 +982,7 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
   uint8_t idx = (cfg.style == STYLE_MIX && st.active > 0) ? (uint8_t)(st.active - 1) : st.active;
   if (idx >= st.providerCount) idx = 0;
   const ProviderView& v = st.providers[idx];
+  const uint32_t sampleAgeSec = sampleAge(v, now);
   g_staleDim = v.stale && !v.error[0];
   drawHeader(g, v.name, now, st.tzOffsetMin);
 
@@ -969,11 +990,11 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
     g_staleDim = false;
     drawError(g, v.error, v.hint);
   } else if (cfg.style == STYLE_DIALS) {
-    drawDialsContent(g, v, now, st.tzOffsetMin, syncAgeSec);
+    drawDialsContent(g, v, now, st.tzOffsetMin, sampleAgeSec);
   } else if (cfg.style == STYLE_BIG) {
-    drawBigContent(g, v, now, syncAgeSec);
+    drawBigContent(g, v, now, sampleAgeSec);
   } else {
-    drawClassicContent(g, v, now, st.tzOffsetMin, syncAgeSec);
+    drawClassicContent(g, v, now, st.tzOffsetMin, sampleAgeSec);
   }
 
   drawFooter(g, st, cfg, &v, nowMs, now);

@@ -49,7 +49,8 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
     copyStr(v.name, sizeof(v.name), name);
     copyStr(v.error, sizeof(v.error), p["error"] | "");
     copyStr(v.hint, sizeof(v.hint), p["hint"] | "");
-    v.updatedEpoch = p["updated"] | 0UL;
+    // A ping updates the clock, never the timestamp of a usage sample.
+    v.updatedEpoch = p["updated"] | (doc["now"] | 0UL);
     v.stale = p["stale"] | false;
 
     uint8_t r = 0;
