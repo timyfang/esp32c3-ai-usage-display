@@ -232,5 +232,104 @@ class TestSpec6MacLockAndDisplaySleep(unittest.TestCase):
         self.assertTrue(bridge._parse_display_awake("Internal failure"))
 
 
+class TestSpec7ClaudeHooksAndIpc(unittest.TestCase):
+    def test_claude_hook_event_mapping_and_duration_filter(self):
+        import claude_hook
+
+        with tempfile.TemporaryDirectory() as td:
+            sess = os.path.join(td, "sessions.json")
+            # PermissionRequest -> perm alert with tool + project basename only
+            m_perm = claude_hook.map_hook_event(
+                {"hook_event_name": "PermissionRequest", "tool_name": "Bash", "cwd": "/Users/a/proj/sd2-ai-usage"},
+                sessions_path=sess,
+            )
+            self.assertEqual(m_perm["kind"], "perm")
+            self.assertEqual(m_perm["title"], "Claude 需要許可")
+            self.assertEqual(m_perm["detail"], "Bash · sd2-ai-usage")
+
+            # Notification elicitation -> ask alert
+            m_ask = claude_hook.map_hook_event(
+                {"hook_event_name": "Notification", "notification_type": "elicitation_dialog", "cwd": "/tmp/demo"},
+                sessions_path=sess,
+            )
+            self.assertEqual(m_ask["kind"], "ask")
+            self.assertEqual(m_ask["title"], "Claude 等你回覆")
+
+            # UserPromptSubmit clears alert and records start time
+            m_start = claude_hook.map_hook_event(
+                {"hook_event_name": "UserPromptSubmit", "session_id": "s1"},
+                sessions_path=sess, now=1000.0,
+            )
+            self.assertEqual(m_start, {"type": "alert", "clear": True})
+
+            # Short Stop (<30s) is ignored
+            m_short = claude_hook.map_hook_event(
+                {"hook_event_name": "Stop", "session_id": "s1", "cwd": "/tmp/demo"},
+                sessions_path=sess, min_done_sec=30.0, now=1010.0,
+            )
+            self.assertIsNone(m_short)
+
+            # Long Stop (>=30s) produces done alert
+            claude_hook.map_hook_event(
+                {"hook_event_name": "UserPromptSubmit", "session_id": "s2"},
+                sessions_path=sess, now=2000.0,
+            )
+            m_long = claude_hook.map_hook_event(
+                {"hook_event_name": "Stop", "session_id": "s2", "cwd": "/tmp/demo"},
+                sessions_path=sess, min_done_sec=30.0, now=2045.0,
+            )
+            self.assertEqual(m_long["kind"], "done")
+            self.assertEqual(m_long["title"], "Claude 任務完成")
+
+    def test_claude_hook_fail_silent_when_bridge_stopped(self):
+        import subprocess
+        import time as _t
+
+        t0 = _t.time()
+        env = dict(os.environ, SD2_BRIDGE_SOCKET="/tmp/nonexistent-sd2-bridge-test.sock")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "claude_hook.py")],
+            input='{"hook_event_name":"PermissionRequest","tool_name":"Bash"}',
+            text=True, capture_output=True, env=env, timeout=2,
+        )
+        elapsed = _t.time() - t0
+        self.assertEqual(proc.returncode, 0)
+        self.assertLess(elapsed, 0.5)
+
+    def test_ipc_socket_roundtrip_and_hook_merge_uninstall(self):
+        import claude_hook
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "bridge.sock")
+            srv = bridge.open_ipc_socket(sock_path)
+            self.assertIsNotNone(srv)
+            try:
+                ok = claude_hook.send_to_bridge(
+                    {"type": "alert", "kind": "perm", "title": "Claude 需要許可", "detail": "Bash", "ttl": 30},
+                    socket_path=sock_path,
+                )
+                self.assertTrue(ok)
+                msgs = bridge.drain_ipc_messages(srv)
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(msgs[0]["kind"], "perm")
+            finally:
+                srv.close()
+
+        # Verify merge preserves existing keys & custom hooks and uninstall cleanly removes only SD2
+        existing = {
+            "theme": "dark",
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "echo user-hook"}]}],
+            },
+        }
+        installed = bridge.merge_claude_hooks(existing, hook_script="/path/claude_hook.py", remove=False)
+        self.assertEqual(installed["theme"], "dark")
+        self.assertEqual(len(installed["hooks"]["Stop"]), 2)
+        self.assertEqual(len(installed["hooks"]["PermissionRequest"]), 1)
+
+        removed = bridge.merge_claude_hooks(installed, hook_script="/path/claude_hook.py", remove=True)
+        self.assertEqual(removed, existing)
+
+
 if __name__ == "__main__":
     unittest.main()

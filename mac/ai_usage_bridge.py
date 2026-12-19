@@ -22,6 +22,7 @@ Common commands (run from the folder that holds this file):
 
 import argparse
 import datetime as dt
+import difflib
 import errno
 import fcntl
 import glob
@@ -31,6 +32,7 @@ import plistlib
 import re
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -50,6 +52,10 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LAUNCH_LABEL = "com.sd2.ai-usage-bridge"
 PLIST_PATH = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LAUNCH_LABEL)
 DEFAULT_LOG_PATH = os.path.expanduser("~/Library/Logs/sd2-ai-usage.log")
+CACHE_DIR = os.path.expanduser("~/Library/Caches/sd2-ai-usage")
+IPC_SOCKET_PATH = os.path.join(CACHE_DIR, "bridge.sock")
+CLAUDE_SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
+CLAUDE_HOOK_SCRIPT = os.path.join(HERE, "claude_hook.py")
 LOG_MAX_BYTES = 512 * 1024  # 512 KB per file (SPEC-2 / A5)
 LOG_BACKUP_COUNT = 2
 
@@ -110,6 +116,10 @@ MSG = {
     "hint_network": "請檢查網路，將自動重試",
     "hint_not_found": "請安裝 CodexBar CLI",
     "hint_default": "請在 CodexBar 重新登入",
+    # SPEC-7 (C3): Claude Code alert titles (kept here so make_fonts.py bundles every glyph)
+    "alert_perm": "Claude 需要許可",
+    "alert_ask": "Claude 等你回覆",
+    "alert_done": "Claude 任務完成",
 }
 # --- display strings (zh-TW) end -------------------------------------------
 
@@ -618,6 +628,207 @@ def is_mac_locked_or_asleep():
 
 
 # ---------------------------------------------------------------------------
+# Local IPC socket & Claude Code hook installer (SPEC-7 / C3)
+# ---------------------------------------------------------------------------
+CLAUDE_HOOK_EVENTS = (
+    "PermissionRequest",
+    "Notification",
+    "Stop",
+    "UserPromptSubmit",
+    "PostToolUse",
+)
+
+
+def open_ipc_socket(socket_path=IPC_SOCKET_PATH):
+    """Creates a local-user-only (0600) Unix domain socket for instant alert delivery."""
+    try:
+        os.makedirs(os.path.dirname(socket_path), mode=0o700, exist_ok=True)
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(socket_path)
+        os.chmod(socket_path, 0o600)
+        srv.listen(8)
+        srv.setblocking(False)
+        return srv
+    except OSError as e:
+        log("無法建立本地事件通道 %s：%s（不影響用量更新）" % (socket_path, e))
+        return None
+
+
+def drain_ipc_messages(srv):
+    """Accepts pending connections on `srv` and returns valid alert message dicts."""
+    msgs = []
+    if srv is None:
+        return msgs
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        try:
+            conn.settimeout(0.2)
+            chunks = []
+            total = 0
+            while total < 4096:
+                data = conn.recv(1024)
+                if not data:
+                    break
+                chunks.append(data)
+                total += len(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).split(b"\n", 1)[0].strip()
+            if raw.startswith(b"{"):
+                obj = json.loads(raw.decode("utf-8", "replace"))
+                if isinstance(obj, dict) and obj.get("type") == "alert":
+                    msgs.append(obj)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return msgs
+
+
+def _build_claude_hook_command(hook_script=CLAUDE_HOOK_SCRIPT):
+    py = shutil.which("python3") or sys.executable or "/usr/bin/python3"
+    return "%s %s" % (py, hook_script)
+
+
+def _is_sd2_hook_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    for h in entry.get("hooks") or []:
+        if isinstance(h, dict) and "claude_hook.py" in str(h.get("command") or ""):
+            return True
+    return False
+
+
+def merge_claude_hooks(settings, hook_script=CLAUDE_HOOK_SCRIPT, remove=False):
+    """Returns a new settings dict with SD2 hooks cleanly added or removed."""
+    out = json.loads(json.dumps(settings if isinstance(settings, dict) else {}))
+    hooks = out.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+
+    cmd = _build_claude_hook_command(hook_script)
+    new_entry = {
+        "hooks": [
+            {"type": "command", "command": cmd, "timeout": 3}
+        ]
+    }
+    for ev in CLAUDE_HOOK_EVENTS:
+        existing = [x for x in (hooks.get(ev) or []) if not _is_sd2_hook_entry(x)]
+        if not remove:
+            existing.append(json.loads(json.dumps(new_entry)))
+        if existing:
+            hooks[ev] = existing
+        elif ev in hooks:
+            del hooks[ev]
+
+    if hooks:
+        out["hooks"] = hooks
+    elif "hooks" in out:
+        del out["hooks"]
+    return out
+
+
+def cmd_claude_hooks(action, settings_path=CLAUDE_SETTINGS_PATH):
+    """Preview, install, or uninstall SD2 hooks in ~/.claude/settings.json."""
+    if os.path.exists(settings_path):
+        with open(settings_path, "r", encoding="utf-8") as f:
+            before_text = f.read()
+        try:
+            before_obj = json.loads(before_text) if before_text.strip() else {}
+        except ValueError as e:
+            print("無法解析 %s：%s" % (settings_path, e))
+            return 1
+    else:
+        before_text = "{}\n"
+        before_obj = {}
+
+    remove = (action == "uninstall")
+    after_obj = merge_claude_hooks(before_obj, remove=remove)
+    after_text = json.dumps(after_obj, indent=2, ensure_ascii=False) + "\n"
+
+    diff = "".join(difflib.unified_diff(
+        before_text.splitlines(keepends=True),
+        after_text.splitlines(keepends=True),
+        fromfile=settings_path + " (before)",
+        tofile=settings_path + " (after)",
+    ))
+    if not diff:
+        print("設定檔已經是目標狀態，無需變更。")
+        return 0
+    if action == "preview":
+        print(diff)
+        return 0
+
+    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+    if os.path.exists(settings_path):
+        backup = "%s.sd2-backup-%s" % (settings_path, time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(settings_path, backup)
+        print("已備份原設定檔至：%s" % backup)
+    tmp = settings_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(after_text)
+    os.replace(tmp, settings_path)
+    print("已%s Claude Code hooks：%s" % ("移除" if remove else "安裝", settings_path))
+    return 0
+
+
+def cmd_send_alert(cfg, kind, detail, ttl):
+    """Sends a test alert to the running bridge socket (or directly to the cube if idle)."""
+    if kind == "clear":
+        msg = {"type": "alert", "clear": True}
+    else:
+        titles = {
+            "perm": MSG["alert_perm"],
+            "ask": MSG["alert_ask"],
+            "done": MSG["alert_done"],
+        }
+        msg = {
+            "type": "alert",
+            "kind": kind,
+            "title": titles[kind],
+            "detail": detail or "sd2-ai-usage",
+            "ttl": max(3, min(300, int(ttl))),
+        }
+
+    # Prefer the running bridge's IPC socket so we don't collide on the USB port.
+    if os.path.exists(IPC_SOCKET_PATH):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(1.0)
+            sock.connect(IPC_SOCKET_PATH)
+            sock.sendall((json.dumps(msg, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii"))
+            print("已透過背景程式送出提醒：%s" % json.dumps(msg, ensure_ascii=False))
+            return 0
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    cube, info = connect(cfg.get("port"), quiet=True)
+    if not cube:
+        explain_connect_failure(info, cfg.get("port"))
+        return 1
+    try:
+        cube.send(msg)
+        ack = cube.wait_for("ack", 3.0)
+        print("已直接送出提醒，方塊回覆：%s" % (json.dumps(ack) if ack else "（沒有回覆）"))
+        return 0 if ack else 1
+    finally:
+        cube.close()
+
+
+# ---------------------------------------------------------------------------
 # USB serial (POSIX, no pyserial needed)
 # ---------------------------------------------------------------------------
 class PortBusy(Exception):
@@ -1116,109 +1327,143 @@ def cmd_run(cfg, demo):
     codexbar = None
     mtime = config_mtime()
     sent_display = None
+    ipc_sock = open_ipc_socket()
+    pending_alert = None
 
-    while True:
-        now = time.time()
-        try:
-            # Pick up config changes (e.g. `--invert off` while running).
-            m = config_mtime()
-            if m != mtime:
-                mtime = m
-                cfg = load_config()
-                cache.grace_polls = max(1, int(cfg.get("stale_grace_polls", 3)))
-                log("設定檔已更新")
-                last_poll = 0.0
-                last_sent_sig = None
+    try:
+        while True:
+            now = time.time()
+            try:
+                # Drain any Claude Code hook alert immediately (SPEC-7 / C3).
+                for al in drain_ipc_messages(ipc_sock):
+                    pending_alert = al
 
-            if cube is None and now - last_scan >= SCAN_SECONDS:
-                last_scan = now
-                cube, info = connect(cfg.get("port"), quiet=True)
-                if cube:
-                    log("已連線到方塊 %s（韌體 %s）" % (cube.path, info.get("fw")))
-                    last_reason = None
-                    no_reply_streak = 0
-                    sent_display = None
-                    last_send = 0.0
-                    last_full_send = 0.0
+                # Pick up config changes (e.g. `--invert off` while running).
+                m = config_mtime()
+                if m != mtime:
+                    mtime = m
+                    cfg = load_config()
+                    cache.grace_polls = max(1, int(cfg.get("stale_grace_polls", 3)))
+                    log("設定檔已更新")
+                    last_poll = 0.0
                     last_sent_sig = None
-                    sent_screen_off = None
-                else:
-                    if info != last_reason:
-                        last_reason = info
-                        log({"no-port": "等待方塊插上 USB…",
-                             "busy": "方塊正被其他程式使用，稍後重試…",
-                             "no-reply": "找到序列埠但方塊沒有回應（韌體正確嗎？）"}.get(info, info))
-                    if info == "no-reply":
-                        no_reply_streak += 1
-                        if no_reply_streak >= 2 and now - last_hard_reset >= HARD_RESET_COOLDOWN_SECONDS:
-                            last_hard_reset = now
-                            if try_recover_unresponsive_cube(cfg.get("port")):
-                                no_reply_streak = 0
-                                last_scan = 0.0  # retry connect right away
-                    else:
+
+                if cube is None and now - last_scan >= SCAN_SECONDS:
+                    last_scan = now
+                    cube, info = connect(cfg.get("port"), quiet=True)
+                    if cube:
+                        log("已連線到方塊 %s（韌體 %s）" % (cube.path, info.get("fw")))
+                        last_reason = None
                         no_reply_streak = 0
-
-            if cube is not None:
-                if cfg["display"] and cfg["display"] != sent_display:
-                    cube.send(dict({"type": "config"}, **cfg["display"]))
-                    sent_display = dict(cfg["display"])
-                    log("已套用顯示設定 %s" % json.dumps(sent_display))
-
-                # SPEC-6 (E1): mirror Mac lock / display sleep state via RAM-only screen message.
-                if cfg.get("sleep_with_mac", True) and now - last_lock_check >= LOCK_CHECK_SECONDS:
-                    last_lock_check = now
-                    mac_sleeping = is_mac_locked_or_asleep()
-                elif not cfg.get("sleep_with_mac", True):
-                    mac_sleeping = False
-
-                if mac_sleeping != sent_screen_off:
-                    cube.send({"type": "screen", "off": mac_sleeping})
-                    sent_screen_off = mac_sleeping
-                    log("Mac %s，方塊螢幕%s" % (
-                        "已鎖定／螢幕關閉" if mac_sleeping else "已喚醒",
-                        "關閉" if mac_sleeping else "開啟",
-                    ))
-
-                if demo:
-                    if providers is None or now - last_full_send >= KEEPALIVE_SECONDS:
-                        providers = demo_providers()
-                elif (not mac_sleeping) and (
-                    providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"]))
-                ):
-                    codexbar = codexbar or find_codexbar()
-                    last_poll = now
-                    if codexbar:
-                        log("向 CodexBar 讀取用量…")
-                        providers = fetch_all(codexbar, cfg["providers"], cache=cache)
+                        sent_display = None
+                        last_send = 0.0
+                        last_full_send = 0.0
+                        last_sent_sig = None
+                        sent_screen_off = None
                     else:
-                        log("找不到 CodexBar CLI（brew install --cask steipete/tap/codexbar）")
-                        providers = [{"name": "CodexBar", "updated": 0, "rows": [],
-                                      "error": MSG["not_found"], "hint": MSG["hint_not_found"],
-                                      "stale": False}]
+                        if info != last_reason:
+                            last_reason = info
+                            log({"no-port": "等待方塊插上 USB…",
+                                 "busy": "方塊正被其他程式使用，稍後重試…",
+                                 "no-reply": "找到序列埠但方塊沒有回應（韌體正確嗎？）"}.get(info, info))
+                        if info == "no-reply":
+                            no_reply_streak += 1
+                            if no_reply_streak >= 2 and now - last_hard_reset >= HARD_RESET_COOLDOWN_SECONDS:
+                                last_hard_reset = now
+                                if try_recover_unresponsive_cube(cfg.get("port")):
+                                    no_reply_streak = 0
+                                    last_scan = 0.0  # retry connect right away
+                        else:
+                            no_reply_streak = 0
 
-                if providers:
-                    sig = frame_signature(providers, cfg["rotate_seconds"])
-                    need_full = (not mac_sleeping) and (
-                        (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
-                    )
-                    if need_full:
-                        cube.send(build_frame(providers, cfg["rotate_seconds"]))
-                        last_sent_sig = sig
-                        last_full_send = now
-                        last_send = now
-                    elif now - last_send >= KEEPALIVE_SECONDS:
-                        cube.send(build_ping())
-                        last_send = now
+                if cube is not None:
+                    if cfg["display"] and cfg["display"] != sent_display:
+                        cube.send(dict({"type": "config"}, **cfg["display"]))
+                        sent_display = dict(cfg["display"])
+                        log("已套用顯示設定 %s" % json.dumps(sent_display))
 
-                for msg in cube.read_messages(0.0):
-                    if msg.get("type") == "error":
-                        log("方塊回報錯誤：%s" % msg.get("message"))
-        except OSError as e:
-            if cube is not None:
-                log("與方塊的連線中斷（%s），等待重新連線…" % e)
-                cube.close()
-                cube = None
-        time.sleep(1.0)
+                    # SPEC-6 (E1): mirror Mac lock / display sleep state via RAM-only screen message.
+                    if cfg.get("sleep_with_mac", True) and now - last_lock_check >= LOCK_CHECK_SECONDS:
+                        last_lock_check = now
+                        mac_sleeping = is_mac_locked_or_asleep()
+                    elif not cfg.get("sleep_with_mac", True):
+                        mac_sleeping = False
+
+                    if mac_sleeping != sent_screen_off:
+                        cube.send({"type": "screen", "off": mac_sleeping})
+                        sent_screen_off = mac_sleeping
+                        log("Mac %s，方塊螢幕%s" % (
+                            "已鎖定／螢幕關閉" if mac_sleeping else "已喚醒",
+                            "關閉" if mac_sleeping else "開啟",
+                        ))
+
+                    if pending_alert is not None:
+                        cube.send(pending_alert)
+                        last_send = now
+                        log("已推送事件提醒：%s" % (
+                            "清除" if pending_alert.get("clear") else pending_alert.get("title", "")
+                        ))
+                        pending_alert = None
+
+                    if demo:
+                        if providers is None or now - last_full_send >= KEEPALIVE_SECONDS:
+                            providers = demo_providers()
+                    elif (not mac_sleeping) and (
+                        providers is None or now - last_poll >= max(60, int(cfg["poll_seconds"]))
+                    ):
+                        codexbar = codexbar or find_codexbar()
+                        last_poll = now
+                        if codexbar:
+                            log("向 CodexBar 讀取用量…")
+                            providers = fetch_all(codexbar, cfg["providers"], cache=cache)
+                        else:
+                            log("找不到 CodexBar CLI（brew install --cask steipete/tap/codexbar）")
+                            providers = [{"name": "CodexBar", "updated": 0, "rows": [],
+                                          "error": MSG["not_found"], "hint": MSG["hint_not_found"],
+                                          "stale": False}]
+
+                    if providers:
+                        sig = frame_signature(providers, cfg["rotate_seconds"])
+                        need_full = (not mac_sleeping) and (
+                            (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
+                        )
+                        if need_full:
+                            cube.send(build_frame(providers, cfg["rotate_seconds"]))
+                            last_sent_sig = sig
+                            last_full_send = now
+                            last_send = now
+                        elif now - last_send >= KEEPALIVE_SECONDS:
+                            cube.send(build_ping())
+                            last_send = now
+
+                    for msg in cube.read_messages(0.0):
+                        if msg.get("type") == "error":
+                            log("方塊回報錯誤：%s" % msg.get("message"))
+            except OSError as e:
+                if cube is not None:
+                    log("與方塊的連線中斷（%s），等待重新連線…" % e)
+                    cube.close()
+                    cube = None
+            if ipc_sock is not None:
+                try:
+                    select.select([ipc_sock], [], [], 1.0)
+                except OSError:
+                    time.sleep(1.0)
+            else:
+                time.sleep(1.0)
+    finally:
+        if cube is not None:
+            cube.close()
+        if ipc_sock is not None:
+            try:
+                ipc_sock.close()
+            except OSError:
+                pass
+            try:
+                if os.path.exists(IPC_SOCKET_PATH):
+                    os.unlink(IPC_SOCKET_PATH)
+            except OSError:
+                pass
 
 
 def launchctl(*args):
@@ -1336,11 +1581,27 @@ def main():
                     help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
     ap.add_argument("--scale", type=int, default=2, choices=[1, 2, 3, 4],
                     help="搭配 --screenshot：放大倍數（預設 2）")
+    ap.add_argument("--send-alert", choices=["perm", "ask", "done", "clear"],
+                    help="測試推送 Claude 事件彈窗（perm/ask/done/clear）")
+    ap.add_argument("--alert-detail", default="", help="搭配 --send-alert：副標文字（例如工具與專案名）")
+    ap.add_argument("--alert-ttl", type=int, default=30, help="搭配 --send-alert：顯示秒數（預設 30）")
+    ap.add_argument("--preview-claude-hooks", action="store_true",
+                    help="預覽 ~/.claude/settings.json 要加入的 hooks 差異（不寫入）")
+    ap.add_argument("--install-claude-hooks", action="store_true",
+                    help="備份並在 ~/.claude/settings.json 安裝 Claude Code hooks")
+    ap.add_argument("--uninstall-claude-hooks", action="store_true",
+                    help="從 ~/.claude/settings.json 移除 SD2 hooks")
     ap.add_argument("--agent-stop", action="store_true", help="暫停背景程式")
     ap.add_argument("--agent-start", action="store_true", help="啟動背景程式")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
+    if args.preview_claude_hooks:
+        return cmd_claude_hooks("preview")
+    if args.install_claude_hooks:
+        return cmd_claude_hooks("install")
+    if args.uninstall_claude_hooks:
+        return cmd_claude_hooks("uninstall")
     if args.agent_stop:
         return cmd_agent("stop")
     if args.agent_start:
@@ -1391,6 +1652,8 @@ def main():
     if changes:
         return cmd_display(cfg, changes)
 
+    if args.send_alert:
+        return cmd_send_alert(cfg, args.send_alert, args.alert_detail, args.alert_ttl)
     if args.screenshot:
         return cmd_screenshot(cfg, args.screenshot, args.all_pages, args.demo, args.scale)
     if args.check:

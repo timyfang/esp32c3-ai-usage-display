@@ -256,6 +256,10 @@ static void handleCompleteLine(const char* line, size_t len) {
     case MsgType::Screen:
       Serial.printf("{\"type\":\"screen\",\"off\":%s}\n", st.hostScreenOff ? "true" : "false");
       break;
+    case MsgType::Alert:
+      dirty = true;
+      Serial.printf("{\"type\":\"ack\",\"alert\":%s}\n", st.alert.active ? "true" : "false");
+      break;
     case MsgType::Invalid:
       Serial.print("{\"type\":\"error\",\"message\":\"invalid line\"}\n");
       break;
@@ -291,6 +295,12 @@ static void pollSerial() {
 // Lightweight display signature so loop() skips redundant SPI redraws when
 // nothing visible changed (SPEC-2 / E4).
 static uint64_t computeRenderSig(uint32_t nowMs) {
+  if (st.alert.active) {
+    uint32_t remSec = ((int32_t)(st.alert.expiresAtMs - nowMs) > 0)
+                          ? (st.alert.expiresAtMs - nowMs) / 1000UL
+                          : 0;
+    return 0x200000000ULL | ((uint64_t)st.alert.kind << 20) | (uint64_t)remSec;
+  }
   if (!st.hasData || st.providerCount == 0) {
     return 0x100000000ULL | (uint64_t)((nowMs / 1000UL) % 4UL);
   }
@@ -400,7 +410,13 @@ void loop() {
   }
   g_wasPlugged = plugged;
 
-  if (st.hasData && st.providerCount > 1 && st.rotateSec > 0 &&
+  // Auto-expire Claude Code event alert overlay (SPEC-7 / C3).
+  if (st.alert.active && (int32_t)(nowMs - st.alert.expiresAtMs) >= 0) {
+    st.alert.active = false;
+    dirty = true;
+  }
+
+  if (st.hasData && st.providerCount > 1 && st.rotateSec > 0 && !st.alert.active &&
       (int32_t)(nowMs - st.alertHoldUntilMs) >= 0 &&
       nowMs - st.lastRotateMillis >= (uint32_t)st.rotateSec * 1000UL) {
     st.active = (uint8_t)((st.active + 1) % st.providerCount);
@@ -459,7 +475,7 @@ void loop() {
 
   if (!screenOff) {
     const uint64_t sig = computeRenderSig(nowMs);
-    const bool animTick = (alertLvl >= 1) && (nowMs - lastDraw >= 65UL);
+    const bool animTick = (alertLvl >= 1 || st.alert.active) && (nowMs - lastDraw >= 65UL);
     if (dirty || sig != lastRenderSig || animTick) {
       render(nowMs);
     }

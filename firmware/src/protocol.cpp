@@ -193,6 +193,26 @@ static void parseScreen(JsonDocument& doc, AppState& st, uint32_t nowMs) {
   st.lastFrameMillis = nowMs;
 }
 
+static void parseAlert(JsonDocument& doc, AppState& st, uint32_t nowMs) {
+  st.lastFrameMillis = nowMs;
+  if (doc["clear"] | false) {
+    st.alert.active = false;
+    return;
+  }
+  const char* kind = doc["kind"] | "perm";
+  if (strcmp(kind, "done") == 0) st.alert.kind = 3;
+  else if (strcmp(kind, "ask") == 0) st.alert.kind = 2;
+  else st.alert.kind = 1;
+
+  copyStr(st.alert.title, sizeof(st.alert.title), doc["title"] | "Claude 需要許可");
+  copyStr(st.alert.detail, sizeof(st.alert.detail), doc["detail"] | "");
+  int ttl = doc["ttl"] | 60;
+  if (ttl < 3) ttl = 3;
+  if (ttl > 300) ttl = 300;
+  st.alert.expiresAtMs = nowMs + (uint32_t)ttl * 1000UL;
+  st.alert.active = true;
+}
+
 MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cfg,
                    uint32_t nowMs, bool& cfgChanged) {
   cfgChanged = false;
@@ -212,6 +232,10 @@ MsgType handleLine(const char* line, size_t len, AppState& st, DisplayConfig& cf
   if (strcmp(type, "screen") == 0) {
     parseScreen(doc, st, nowMs);
     return MsgType::Screen;
+  }
+  if (strcmp(type, "alert") == 0) {
+    parseAlert(doc, st, nowMs);
+    return MsgType::Alert;
   }
   if (strcmp(type, "config") == 0) {
     cfgChanged = parseConfig(doc, cfg);

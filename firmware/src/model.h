@@ -52,6 +52,14 @@ struct DisplayConfig {
   uint16_t idleOffSec = 300;
 };
 
+struct AlertBanner {
+  bool active = false;
+  uint8_t kind = 0;        // 1 = perm (orange), 2 = ask (cyan), 3 = done (green)
+  char title[48] = {0};    // UTF-8 title, e.g. "Claude 需要許可"
+  char detail[64] = {0};   // tool / project name
+  uint32_t expiresAtMs = 0;
+};
+
 struct AppState {
   ProviderView providers[MAX_PROVIDERS];
   uint8_t providerCount = 0;
@@ -72,6 +80,9 @@ struct AppState {
 
   // SPEC-6: transient (RAM-only, never NVS) host lock/sleep screen-off flag
   bool hostScreenOff = false;
+
+  // SPEC-7: transient full-screen alert overlay (Claude Code hooks)
+  AlertBanner alert;
 };
 
 // Highest usage % among valid rows of a provider (0 if error or stale).

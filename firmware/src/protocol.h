@@ -11,6 +11,8 @@
 //    "brightness":80,"bl_active_high":false,"warn_pct":80,"crit_pct":90,
 //    "idle_off_sec":300}                          (any subset of keys)
 //   {"type":"screen","off":true}                  (RAM-only host lock/sleep screen off, SPEC-6)
+//   {"type":"alert","kind":"perm","title":"...","detail":"...","ttl":60}  (SPEC-7)
+//   {"type":"alert","clear":true}                 (dismiss active alert, SPEC-7)
 //   {"type":"snap"}                               (screenshot of the current screen)
 //
 // Text fields are UTF-8 (JSON \u escapes are decoded by ArduinoJson).
@@ -24,7 +26,7 @@
 
 #include "model.h"
 
-enum class MsgType { Usage, Config, Hello, Snap, Ping, Screen, Invalid };
+enum class MsgType { Usage, Config, Hello, Snap, Ping, Screen, Alert, Invalid };
 
 // Parses one line and updates state/config. `cfgChanged` is set when a
 // config message changed at least one value.

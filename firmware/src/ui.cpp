@@ -540,12 +540,58 @@ static void drawError(TFT_eSPI& g, const char* msg, const char* hint) {
 }
 
 // ---------------------------------------------------------------------------
+static void drawAlertOverlay(TFT_eSPI& g, const AlertBanner& al, uint32_t nowMs) {
+  uint16_t accent = (al.kind == 3) ? COL_GREEN : (al.kind == 2) ? COL_CYAN : COL_ORANGE;
+  const char* badge = (al.kind == 3) ? "OK" : (al.kind == 2) ? "?" : "!";
+  const char* footPrefix = (al.kind == 3) ? "自動返回" : "請回到終端機確認";
+
+  // Pulsing outer alert frame
+  uint32_t ph = nowMs % 900UL;
+  uint32_t tri = ph < 450UL ? ph : (900UL - ph);
+  uint8_t num = (uint8_t)(45U + (55U * tri) / 450UL);
+  uint16_t frameCol = C(scaleRgb565(accent, num, 100));
+  for (int i = 0; i < 4; i++) {
+    g.drawRect(i, i, W - 2 * i, W - 2 * i, frameCol);
+  }
+
+  // Badge circle
+  g.fillSmoothCircle(W / 2, 58, 22, C(accent), C(COL_BG));
+  text(g, F_TITLE, C_BASELINE, COL_BG, accent, badge, W / 2, 67);
+
+  // Title
+  text(g, F_TITLE, C_BASELINE, COL_TEXT, COL_BG, al.title, W / 2, 112);
+
+  // Detail card (tool / project folder)
+  if (al.detail[0]) {
+    g.fillSmoothRoundRect(18, 128, W - 36, 46, 8, C(COL_CARD), C(COL_BG));
+    if (textW(g, F_SMALL, al.detail) <= W - 52) {
+      text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_CARD, al.detail, W / 2, 156);
+    } else {
+      drawWrapped(g, al.detail, 146, 17, 2, COL_MUTED, COL_CARD);
+    }
+  }
+
+  // Countdown footer
+  uint32_t rem = ((int32_t)(al.expiresAtMs - nowMs) > 0)
+                     ? ((al.expiresAtMs - nowMs + 999UL) / 1000UL)
+                     : 0;
+  char foot[48];
+  snprintf(foot, sizeof(foot), "%s · %lus", footPrefix, (unsigned long)rem);
+  text(g, F_SMALL, C_BASELINE, COL_DIM, COL_BG, foot, W / 2, 212);
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t nowMs) {
   g_staleDim = false;
   g.setTextWrap(false, false);
   g.fillRect(0, 0, W, W, C(COL_BG));
+
+  if (st.alert.active) {
+    drawAlertOverlay(g, st.alert, nowMs);
+    return;
+  }
 
   if (!st.hasData || st.providerCount == 0) {
     drawWaiting(g, nowMs);
