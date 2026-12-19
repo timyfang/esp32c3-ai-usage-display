@@ -5,5 +5,7 @@
 #include "font_title_22.h"
 #include "font_label_16.h"
 #include "font_small_15.h"
+#include "font_tiny_13.h"
 #include "font_num_28.h"
 #include "font_num_48.h"
+#include "font_num_60.h"

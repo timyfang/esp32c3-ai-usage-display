@@ -129,6 +129,8 @@ static void loadConfig() {
   if (cfg.critPct > 100) cfg.critPct = 90;
   cfg.idleOffSec = prefs.getUShort("idle", 300);
   if (cfg.idleOffSec > 3600) cfg.idleOffSec = 300;
+  cfg.style = prefs.getUChar("sty", STYLE_CLASSIC);
+  if (cfg.style >= STYLE_COUNT) cfg.style = STYLE_CLASSIC;
   prefs.end();
 }
 
@@ -144,6 +146,7 @@ static void saveConfig() {
   prefs.putUChar("wpct", cfg.warnPct);
   prefs.putUChar("cpct", cfg.critPct);
   prefs.putUShort("idle", cfg.idleOffSec);
+  prefs.putUChar("sty", cfg.style);
   prefs.end();
 }
 
@@ -170,12 +173,12 @@ static void applyDisplayConfig() {
 static void printConfigJson() {
   Serial.printf("{\"invert\":%s,\"rotation\":%u,\"swap_rb\":%s,\"brightness\":%u,"
                 "\"bl_active_high\":%s,\"night_start\":%u,\"night_end\":%u,"
-                "\"warn_pct\":%u,\"crit_pct\":%u,\"idle_off_sec\":%u}",
+                "\"warn_pct\":%u,\"crit_pct\":%u,\"idle_off_sec\":%u,\"style\":\"%s\"}",
                 cfg.invert ? "true" : "false", (unsigned)cfg.rotation,
                 cfg.swapRB ? "true" : "false", (unsigned)cfg.brightness,
                 cfg.blActiveHigh ? "true" : "false", (unsigned)cfg.nightStart,
                 (unsigned)cfg.nightEnd, (unsigned)cfg.warnPct, (unsigned)cfg.critPct,
-                (unsigned)cfg.idleOffSec);
+                (unsigned)cfg.idleOffSec, styleName(cfg.style));
 }
 
 static void replyHello() {
@@ -239,6 +242,8 @@ static void handleCompleteLine(const char* line, size_t len) {
       break;
     case MsgType::Config:
       if (cfgChanged) {
+        uint8_t pages = virtualPageCount(st, cfg);
+        if (pages == 0 || st.active >= pages) st.active = 0;
         saveConfig();
         applyDisplayConfig();
       }
@@ -308,7 +313,8 @@ static uint64_t computeRenderSig(uint32_t nowMs) {
   const uint32_t nowMin = nowEp / 60UL;
   const bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
   const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
-  uint64_t sig = ((uint64_t)nowMin << 16)
+  uint64_t sig = ((uint64_t)nowMin << 20)
+               | ((uint64_t)(cfg.style & 0x0F) << 16)
                | ((uint64_t)(st.active & 0x0F) << 8)
                | ((uint64_t)(st.providerCount & 0x0F) << 4)
                | (linkLost ? 2ULL : 0ULL)
@@ -317,9 +323,7 @@ static uint64_t computeRenderSig(uint32_t nowMs) {
 }
 
 static uint8_t currentAlertLevel() {
-  if (!st.hasData || st.providerCount == 0) return 0;
-  const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
-  return providerAlertLevel(v, cfg);
+  return activeViewAlertLevel(st, cfg);
 }
 
 static bool computeScreenOff(uint32_t nowMs) {
@@ -416,10 +420,11 @@ void loop() {
     dirty = true;
   }
 
-  if (st.hasData && st.providerCount > 1 && st.rotateSec > 0 && !st.alert.active &&
+  const uint8_t pageCount = virtualPageCount(st, cfg);
+  if (pageCount > 1 && st.rotateSec > 0 && !st.alert.active &&
       (int32_t)(nowMs - st.alertHoldUntilMs) >= 0 &&
       nowMs - st.lastRotateMillis >= (uint32_t)st.rotateSec * 1000UL) {
-    st.active = (uint8_t)((st.active + 1) % st.providerCount);
+    st.active = (uint8_t)((st.active + 1) % pageCount);
     st.lastRotateMillis = nowMs;
     dirty = true;
   }

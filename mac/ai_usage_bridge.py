@@ -59,6 +59,7 @@ CLAUDE_HOOK_SCRIPT = os.path.join(HERE, "claude_hook.py")
 LOG_MAX_BYTES = 512 * 1024  # 512 KB per file (SPEC-2 / A5)
 LOG_BACKUP_COUNT = 2
 
+UI_STYLES = ("classic", "dashboard", "dials", "big", "clock", "mix")
 DEFAULT_CONFIG = {
     "providers": ["claude"],
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
@@ -66,7 +67,7 @@ DEFAULT_CONFIG = {
     "stale_grace_polls": 3,  # consecutive failures before showing error screen (SPEC-2 / A2)
     "sleep_with_mac": True,  # turn cube screen off when Mac locks / display sleeps (SPEC-6 / E1)
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
-    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end / warn_pct / crit_pct / idle_off_sec
+    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end / warn_pct / crit_pct / idle_off_sec / style
 }
 
 # --- display strings (zh-TW) begin -----------------------------------------
@@ -499,7 +500,7 @@ def fetch_provider(codexbar, pid):
         if diag:
             log("  %-11s CodexBar：%s" % (pid, diag))
         return entry
-    entry["rows"] = rows[:3]
+    entry["rows"] = rows[:4]
     entry["updated"] = parse_iso(usage.get("updatedAt")) or int(time.time())
     return entry
 
@@ -521,7 +522,7 @@ def fetch_all(codexbar, providers, cache=None):
 
 
 def demo_providers():
-    """Three pages that cover every layout: 3 rows, 2 cards and the ring gauge."""
+    """Four pages covering every layout: 3 rows, 2 rows, 4 rows (Antigravity) and 1-row ring."""
     now = int(time.time())
     c = PROVIDERS["claude"][1]
     g = PROVIDERS["codex"][1]
@@ -535,6 +536,12 @@ def demo_providers():
         {"name": "ChatGPT", "updated": now - 30, "error": "", "hint": "", "stale": False, "rows": [
             {"label": g[0], "pct": 12.0, "reset": now + 4 * 3600 + 5 * 60, "win": 300, "pd": -31, "pr": False, "pe": 0},
             {"label": g[1], "pct": 48.0, "reset": now + 5 * 86400, "win": 10080, "pd": -2, "pr": False, "pe": 0},
+        ]},
+        {"name": "Antigravity", "updated": now - 45, "error": "", "hint": "", "stale": False, "rows": [
+            {"label": "Gemini 5 小時", "pct": 11.0, "reset": now + 4 * 3600 + 15 * 60, "win": 300, "pd": -4, "pr": False, "pe": 0},
+            {"label": "Gemini 每週", "pct": 20.0, "reset": now + 5 * 86400 + 21 * 3600, "win": 10080, "pd": -2, "pr": False, "pe": 0},
+            {"label": "Claude/GPT 5 小時", "pct": 9.0, "reset": now + 4 * 3600 + 58 * 60, "win": 300},
+            {"label": "Claude/GPT 每週", "pct": 5.0, "reset": now + 6 * 86400 + 23 * 3600, "win": 10080},
         ]},
         {"name": "Copilot", "updated": now - 120, "error": "", "hint": "", "stale": False, "rows": [
             {"label": p[1], "pct": 23.0, "reset": now + 12 * 86400 + 6 * 3600, "win": 43200, "pd": -36, "pr": False, "pe": 0},
@@ -1082,7 +1089,8 @@ def cmd_check(cfg):
             e = fetch_provider(cb, pid)
             if e["error"]:
                 ok = False
-                print("[X] %-11s %s" % (pid, e["error"]))
+                hint_s = ("（%s）" % e["hint"]) if e.get("hint") else ""
+                print("[X] %-11s %s%s" % (pid, e["error"], hint_s))
             else:
                 rows = ", ".join("%s %.0f%%" % (r["label"], r["pct"]) for r in e["rows"])
                 print("[OK] %-11s %s" % (pid, rows))
@@ -1092,11 +1100,15 @@ def cmd_check(cfg):
     print("USB 序列埠：%s" % (", ".join(ports) if ports else "（沒有）"))
     cube, info = connect(cfg.get("port"), quiet=True)
     if cube:
+        c = info.get("config", {})
         print("[OK] 方塊已連線：%s  韌體 %s  可用記憶體 %s bytes" %
               (cube.path, info.get("fw"), info.get("heap")))
-        print("     顯示設定：%s" % json.dumps(info.get("config", {})))
-        if "night_start" in info.get("config", {}):
-            print("     夜間關螢幕：%s%s" % (night_text(info["config"]),
+        print("     顯示設定：%s" % json.dumps(c))
+        if "style" in c:
+            print("     介面風格：%s  警示門檻：%s%% / %s%%  深睡關屏：%ss" %
+                  (c.get("style"), c.get("warn_pct"), c.get("crit_pct"), c.get("idle_off_sec")))
+        if "night_start" in c:
+            print("     夜間關螢幕：%s%s" % (night_text(c),
                                        "（現在是關螢幕時段）" if info.get("screen_off") else ""))
         cube.close()
     else:
@@ -1576,6 +1588,8 @@ def main():
                     help="紅框閃爍＋背光呼吸門檻 %%（預設 90，off 關閉）")
     ap.add_argument("--idle-off", type=idle_off_val, metavar="SECONDS|off",
                     help="Mac 斷訊多久後自動關方塊螢幕（預設 300 秒，off 關閉）")
+    ap.add_argument("--style", choices=UI_STYLES,
+                    help="介面呈現風格：" + " / ".join(UI_STYLES))
     ap.add_argument("--screenshot", metavar="FILE.png", help="把方塊目前的畫面存成 PNG")
     ap.add_argument("--all-pages", action="store_true",
                     help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
@@ -1649,6 +1663,8 @@ def main():
         changes["crit_pct"] = args.crit_pct
     if args.idle_off is not None:
         changes["idle_off_sec"] = args.idle_off
+    if args.style is not None:
+        changes["style"] = args.style
     if changes:
         return cmd_display(cfg, changes)
 

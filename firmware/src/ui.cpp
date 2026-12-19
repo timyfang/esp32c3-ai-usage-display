@@ -65,10 +65,10 @@ static const int CONTENT_W = W - 2 * PAD;
 // ---------------------------------------------------------------------------
 // Fonts (anti-aliased Noto Sans TC subsets, see fonts/fonts.h)
 // ---------------------------------------------------------------------------
-enum Font : uint8_t { F_TITLE, F_LABEL, F_SMALL, F_NUM, F_NUM_XL, F_COUNT };
+enum Font : uint8_t { F_TITLE, F_LABEL, F_SMALL, F_TINY, F_NUM, F_NUM_XL, F_NUM_60, F_COUNT };
 
 static const uint8_t* const FONT_DATA[F_COUNT] = {
-  FONT_TITLE_22, FONT_LABEL_16, FONT_SMALL_15, FONT_NUM_28, FONT_NUM_48,
+  FONT_TITLE_22, FONT_LABEL_16, FONT_SMALL_15, FONT_TINY_13, FONT_NUM_28, FONT_NUM_48, FONT_NUM_60,
 };
 
 static TFT_eSPI* s_fontOwner = nullptr;
@@ -164,6 +164,56 @@ static bool localParts(uint32_t epoch, int32_t tzMin, long& day, int& hh, int& m
   hh = (int)((local % 86400) / 3600);
   mm = (int)((local % 3600) / 60);
   return true;
+}
+
+static bool localDateParts(uint32_t epoch, int32_t tzMin, int& mon, int& mday, int& wday) {
+  int64_t local = (int64_t)epoch + (int64_t)tzMin * 60;
+  if (local < 0) return false;
+  int64_t z = local / 86400;
+  wday = (int)(((z + 4) % 7 + 7) % 7);  // 0 = Sun .. 6 = Sat
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  uint32_t doe = (uint32_t)(z - era * 146097);
+  uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  uint32_t mp = (5 * doy + 2) / 153;
+  mday = (int)(doy - (153 * mp + 2) / 5 + 1);
+  mon = (int)(mp < 10 ? mp + 3 : mp - 9);
+  return true;
+}
+
+static const char* shortProviderName(const char* name) {
+  if (startsWithNoCase(name, "chatgpt") || startsWithNoCase(name, "codex")) return "GPT";
+  if (startsWithNoCase(name, "antigravity")) return "AGY";
+  return name;
+}
+
+static void shortRowLabel(char* out, size_t len, const char* label) {
+  if (strstr(label, "Gemini") && strstr(label, "5"))      { snprintf(out, len, "G 5h"); return; }
+  if (strstr(label, "Gemini") && strstr(label, "週"))     { snprintf(out, len, "G 週"); return; }
+  if (strstr(label, "Claude/GPT") && strstr(label, "5"))  { snprintf(out, len, "3P 5h"); return; }
+  if (strstr(label, "Claude/GPT") && strstr(label, "週")) { snprintf(out, len, "3P 週"); return; }
+  if (strstr(label, "5 小時") || strstr(label, "5h"))      { snprintf(out, len, "5h"); return; }
+  if (strstr(label, "模型"))                               { snprintf(out, len, "模型"); return; }
+  if (strstr(label, "每週"))                               { snprintf(out, len, "每週"); return; }
+  if (strstr(label, "每日"))                               { snprintf(out, len, "每日"); return; }
+  if (strstr(label, "Chat"))                              { snprintf(out, len, "Chat"); return; }
+  if (strstr(label, "額外"))                               { snprintf(out, len, "額外"); return; }
+  snprintf(out, len, "%s", label);
+}
+
+static void formatShortCountdown(char* out, size_t len, uint32_t resetEpoch, uint32_t now) {
+  out[0] = '\0';
+  if (resetEpoch == 0 || now == 0) return;
+  long secs = (long)((int64_t)resetEpoch - (int64_t)now);
+  if (secs <= 0) { snprintf(out, len, "即將重置"); return; }
+  long d = secs / 86400;
+  long h = (secs % 86400) / 3600;
+  long m = (secs % 3600) / 60;
+  if (d >= 7)     snprintf(out, len, "%ld 天後", d);
+  else if (d > 0) snprintf(out, len, "%ld 天 %ld 時", d, h);
+  else if (h > 0) snprintf(out, len, "%ld 時 %ld 分", h, m);
+  else            snprintf(out, len, "%ld 分後", m < 1 ? 1L : m);
 }
 
 static void formatCountdown(char* out, size_t len, uint32_t resetEpoch, uint32_t now) {
@@ -326,6 +376,22 @@ static void drawRow(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint
   }
 }
 
+static void drawRow4(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uint32_t now,
+                     uint32_t syncAgeSec) {
+  const int right = x + w;
+  char sub[48] = "";
+  uint16_t subCol = COL_DIM;
+  if (row.hasPace && row.paceRunout) {
+    formatPace(sub, sizeof(sub), row, syncAgeSec, subCol);
+  } else {
+    formatShortCountdown(sub, sizeof(sub), row.resetEpoch, now);
+  }
+  text(g, F_TINY, L_BASELINE, COL_MUTED, COL_BG, row.label, x, y0 + 13);
+  if (sub[0]) text(g, F_TINY, L_BASELINE, subCol, COL_BG, sub, x, y0 + 27);
+  drawPercentRight(g, F_TITLE, F_TINY, right, y0 + 24, row.pct, COL_BG);
+  drawBar(g, x, y0 + 33, w, 5, row, now, COL_BG);
+}
+
 // One quota: ring gauge with the number in the middle.
 static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
                      uint32_t syncAgeSec) {
@@ -441,8 +507,8 @@ static void drawHeader(TFT_eSPI& g, const char* name, uint32_t now, int32_t tz) 
   text(g, F_TITLE, R_BASELINE, COL_MUTED, COL_BG, clock, W - PAD, 29);
 }
 
-static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, uint32_t nowMs,
-                       uint32_t now) {
+static void drawFooter(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg,
+                       const ProviderView* v, uint32_t nowMs, uint32_t now) {
   const bool prevDim = g_staleDim;
   g_staleDim = false;  // keep footer status readable even when page content is dimmed
   const int cy = 226;
@@ -450,23 +516,33 @@ static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, u
   char msg[48] = "";
   uint16_t col = COL_DIM;
   uint16_t dot = COL_GREEN;
+
+  bool anyStale = v ? v->stale : false;
+  uint32_t upd = v ? v->updatedEpoch : 0;
+  if (!v) {
+    for (uint8_t i = 0; i < st.providerCount; i++) {
+      if (st.providers[i].stale) anyStale = true;
+      if (st.providers[i].updatedEpoch > upd) upd = st.providers[i].updatedEpoch;
+    }
+  }
+
   if (linkLost) {
     snprintf(msg, sizeof(msg), "Mac 未連線");
     col = COL_RED;
     dot = COL_RED;
-  } else if (v.stale) {
+  } else if (anyStale) {
     col = COL_ORANGE;
     dot = COL_ORANGE;
-    if (v.updatedEpoch > 0 && now > 0) {
-      long age = (long)((int64_t)now - (int64_t)v.updatedEpoch);
+    if (upd > 0 && now > 0) {
+      long age = (long)((int64_t)now - (int64_t)upd);
       if (age < 60)        snprintf(msg, sizeof(msg), "暫離 · 舊資料");
       else if (age < 3600) snprintf(msg, sizeof(msg), "暫離 · %ld 分鐘前", age / 60);
       else                 snprintf(msg, sizeof(msg), "暫離 · %ld 小時前", age / 3600);
     } else {
       snprintf(msg, sizeof(msg), "暫離 · 舊資料");
     }
-  } else if (v.updatedEpoch > 0 && now > 0) {
-    long age = (long)((int64_t)now - (int64_t)v.updatedEpoch);
+  } else if (upd > 0 && now > 0) {
+    long age = (long)((int64_t)now - (int64_t)upd);
     if (age < 0) age = 0;
     if (age < 60)        snprintf(msg, sizeof(msg), "剛剛更新");
     else if (age < 3600) snprintf(msg, sizeof(msg), "%ld 分鐘前更新", age / 60);
@@ -482,15 +558,17 @@ static void drawFooter(TFT_eSPI& g, const AppState& st, const ProviderView& v, u
   text(g, F_SMALL, L_BASELINE, col, COL_BG, msg, PAD + 13, cy + 5);
 
   // Page indicator: the current page is a pill in the service's colour.
-  if (st.providerCount > 1) {
+  const uint8_t pages = virtualPageCount(st, cfg);
+  if (pages > 1) {
     const int dotW = 6;
-    const int actW = 16;
-    const int gap = 5;
-    int x = W - PAD - (actW + (st.providerCount - 1) * (dotW + gap));
-    for (uint8_t i = 0; i < st.providerCount; i++) {
+    const int actW = 14;
+    const int gap = 4;
+    int x = W - PAD - (actW + (pages - 1) * (dotW + gap));
+    uint16_t actCol = v ? accentFor(v->name) : COL_CYAN;
+    for (uint8_t i = 0; i < pages; i++) {
       bool active = (i == st.active);
       int w = active ? actW : dotW;
-      uint16_t c = active ? accentFor(v.name) : COL_TRACK;
+      uint16_t c = active ? actCol : COL_TRACK;
       g.fillSmoothRoundRect(x, cy - 3, w, 6, 3, C(c), C(COL_BG));
       x += w + gap;
     }
@@ -581,6 +659,275 @@ static void drawAlertOverlay(TFT_eSPI& g, const AlertBanner& al, uint32_t nowMs)
 }
 
 // ---------------------------------------------------------------------------
+// v2 UI Presentation Styles (SPEC-8)
+// ---------------------------------------------------------------------------
+static uint8_t topRowIndex(const ProviderView& v) {
+  uint8_t best = 0;
+  for (uint8_t i = 1; i < v.rowCount; i++) {
+    if (v.rows[i].pct > v.rows[best].pct) best = i;
+  }
+  return best;
+}
+
+static void drawClassicContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, int32_t tz,
+                               uint32_t syncAgeSec) {
+  if (v.rowCount == 0) {
+    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
+  } else if (v.rowCount == 1) {
+    drawRing(g, v.rows[0], now, tz, syncAgeSec);
+  } else if (v.rowCount == 2) {
+    for (uint8_t i = 0; i < 2; i++) {
+      drawRow(g, PAD, CONTENT_W, 44 + i * 86, v.rows[i], now, tz, syncAgeSec, true);
+    }
+    g.drawFastHLine(PAD, 126, CONTENT_W, C(COL_LINE));
+  } else if (v.rowCount == 3) {
+    for (uint8_t i = 0; i < 3; i++) {
+      drawRow(g, PAD, CONTENT_W, 42 + i * 57, v.rows[i], now, tz, syncAgeSec, false);
+    }
+  } else {
+    for (uint8_t i = 0; i < v.rowCount && i < 4; i++) {
+      drawRow4(g, PAD, CONTENT_W, 40 + i * 43, v.rows[i], now, syncAgeSec);
+    }
+  }
+}
+
+static void drawMiniArc(TFT_eSPI& g, int cx, int cy, int r, int ir, const UsageRow& row,
+                        uint32_t now) {
+  const uint32_t a0 = 40;
+  const uint32_t a1 = 320;
+  g.drawSmoothArc(cx, cy, r, ir, a0, a1, C(COL_TRACK), C(COL_BG), true);
+  if (row.pct >= 0.5f) {
+    uint32_t ae = a0 + (uint32_t)((float)(a1 - a0) * row.pct / 100.0f + 0.5f);
+    if (ae < a0 + 2) ae = a0 + 2;
+    g.drawSmoothArc(cx, cy, r, ir, a0, ae, C(levelColor(row.pct)), C(COL_BG), true);
+  }
+  float e;
+  if (paceFraction(row, now, e)) {
+    float ang = ((float)a0 + (float)(a1 - a0) * e) * (float)DEG_TO_RAD;
+    float rm = (float)(r + ir) / 2.0f;
+    int px = cx - (int)lroundf(rm * sinf(ang));
+    int py = cy + (int)lroundf(rm * cosf(ang));
+    g.fillSmoothCircle(px, py, 4, C(COL_BG));
+    g.fillSmoothCircle(px, py, 2, C(COL_TEXT));
+  }
+}
+
+static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, int32_t tz,
+                             uint32_t syncAgeSec) {
+  if (v.rowCount == 0) {
+    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
+  } else if (v.rowCount == 1) {
+    drawRing(g, v.rows[0], now, tz, syncAgeSec);
+  } else if (v.rowCount == 2) {
+    for (uint8_t i = 0; i < 2; i++) {
+      const UsageRow& r = v.rows[i];
+      int cx = (i == 0) ? 64 : 176;
+      int cy = 108;
+      drawMiniArc(g, cx, cy, 45, 36, r, now);
+
+      char num[8];
+      snprintf(num, sizeof(num), "%d", (int)(r.pct + 0.5f));
+      int nw = textW(g, F_NUM, num);
+      int pw = textW(g, F_TINY, "%");
+      int x0 = cx - (nw + 1 + pw) / 2;
+      text(g, F_NUM, L_BASELINE, COL_TEXT, COL_BG, num, x0, cy + 9);
+      text(g, F_TINY, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 1, cy + 9);
+
+      char sl[20];
+      shortRowLabel(sl, sizeof(sl), r.label);
+      text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 28);
+
+      char pace[32] = "";
+      uint16_t paceCol = COL_DIM;
+      if (r.hasPace) formatPace(pace, sizeof(pace), r, syncAgeSec, paceCol);
+      char cd[28] = "";
+      formatShortCountdown(cd, sizeof(cd), r.resetEpoch, now);
+      if (pace[0]) {
+        text(g, F_TINY, C_BASELINE, paceCol, COL_BG, pace, cx, 176);
+        if (cd[0]) text(g, F_TINY, C_BASELINE, COL_DIM, COL_BG, cd, cx, 196);
+      } else if (cd[0]) {
+        text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, cd, cx, 184);
+      }
+    }
+  } else {
+    // 3 or 4 rows -> 2x2 mini circular dials
+    for (uint8_t i = 0; i < v.rowCount && i < 4; i++) {
+      const UsageRow& r = v.rows[i];
+      int cx = (i % 2 == 0) ? 64 : 176;
+      int cy = (i < 2) ? 84 : 168;
+      drawMiniArc(g, cx, cy, 31, 24, r, now);
+      char num[12];
+      snprintf(num, sizeof(num), "%d%%", (int)(r.pct + 0.5f));
+      text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, num, cx, cy + 5);
+      char sl[20];
+      shortRowLabel(sl, sizeof(sl), r.label);
+      text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 22);
+    }
+  }
+}
+
+static void drawBigContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, uint32_t syncAgeSec) {
+  if (v.rowCount == 0) {
+    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
+    return;
+  }
+  const UsageRow& top = v.rows[topRowIndex(v)];
+  text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, top.label, W / 2, 66);
+
+  char num[8];
+  snprintf(num, sizeof(num), "%d", (int)(top.pct + 0.5f));
+  int nw = textW(g, F_NUM_60, num);
+  int pw = textW(g, F_TITLE, "%");
+  int x0 = W / 2 - (nw + 3 + pw) / 2;
+  text(g, F_NUM_60, L_BASELINE, levelColor(top.pct), COL_BG, num, x0, 134);
+  text(g, F_TITLE, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 3, 134);
+
+  drawBar(g, 16, 150, W - 32, 12, top, now, COL_BG);
+
+  char pace[40] = "";
+  uint16_t paceCol = COL_DIM;
+  if (top.hasPace) formatPace(pace, sizeof(pace), top, syncAgeSec, paceCol);
+  char cd[48] = "";
+  formatCountdown(cd, sizeof(cd), top.resetEpoch, now);
+  if (pace[0]) {
+    text(g, F_SMALL, C_BASELINE, paceCol, COL_BG, pace, W / 2, 186);
+    if (cd[0]) text(g, F_TINY, C_BASELINE, COL_DIM, COL_BG, cd, W / 2, 205);
+  } else if (cd[0]) {
+    text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_BG, cd, W / 2, 194);
+  }
+}
+
+static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg,
+                              uint32_t nowMs, uint32_t now, uint32_t syncAgeSec) {
+  // Compact header
+  text(g, F_LABEL, L_BASELINE, COL_TEXT, COL_BG, "AI 總覽", PAD, 23);
+  char clock[8] = "--:--";
+  long d;
+  int hh, mm;
+  if (now > 0 && localParts(now, st.tzOffsetMin, d, hh, mm)) {
+    snprintf(clock, sizeof(clock), "%02d:%02d", hh, mm);
+  }
+  text(g, F_LABEL, R_BASELINE, COL_MUTED, COL_BG, clock, W - PAD, 23);
+
+  const int pad = 10;
+  const int gap = 8;
+  const int cw = (W - 2 * pad - gap) / 2;  // 106
+  const int ch = 84;
+  uint8_t shown = st.providerCount < 4 ? st.providerCount : 4;
+
+  for (uint8_t i = 0; i < shown; i++) {
+    const ProviderView& v = st.providers[i];
+    int x = pad + (i % 2) * (cw + gap);
+    int y = 32 + (i / 2) * (ch + gap);
+    g_staleDim = v.stale && !v.error[0];
+
+    uint8_t lv = providerAlertLevel(v, cfg);
+    uint16_t border = (lv >= 2) ? COL_RED : (lv == 1) ? COL_ORANGE : COL_LINE;
+    g.fillSmoothRoundRect(x, y, cw, ch, 10, C(COL_CARD), C(COL_BG));
+    g.drawRoundRect(x, y, cw, ch, 10, C(border));
+    if (lv >= 1) g.drawRoundRect(x + 1, y + 1, cw - 2, ch - 2, 9, C(border));
+
+    g.fillSmoothCircle(x + 11, y + 14, 3, C(accentFor(v.name)), C(COL_CARD));
+    text(g, F_TINY, L_BASELINE, COL_MUTED, COL_CARD, shortProviderName(v.name), x + 19, y + 18);
+
+    if (v.error[0]) {
+      g_staleDim = false;
+      text(g, F_SMALL, C_BASELINE, COL_RED, COL_CARD, "無法讀取", x + cw / 2, y + 54);
+    } else if (v.rowCount == 0) {
+      text(g, F_TINY, C_BASELINE, COL_DIM, COL_CARD, "無資料", x + cw / 2, y + 54);
+    } else {
+      uint8_t ti = topRowIndex(v);
+      const UsageRow& top = v.rows[ti];
+      char sl[20];
+      shortRowLabel(sl, sizeof(sl), top.label);
+      text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, sl, x + 9, y + 43);
+
+      char num[8];
+      snprintf(num, sizeof(num), "%d", (int)(top.pct + 0.5f));
+      int pw = textW(g, F_TINY, "%");
+      Font nf = (top.pct >= 99.5f) ? F_TITLE : F_NUM;
+      text(g, nf, R_BASELINE, levelColor(top.pct), COL_CARD, num, x + cw - 8 - pw - 1, y + 46);
+      text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, "%", x + cw - 8 - pw, y + 46);
+
+      if (v.rowCount == 1) {
+        drawBar(g, x + 9, y + 58, cw - 18, 7, v.rows[0], now, COL_CARD);
+        char pace[32] = "";
+        uint16_t paceCol = COL_DIM;
+        if (v.rows[0].hasPace) formatPace(pace, sizeof(pace), v.rows[0], syncAgeSec, paceCol);
+        if (pace[0]) text(g, F_TINY, L_BASELINE, paceCol, COL_CARD, pace, x + 9, y + 78);
+      } else {
+        // Show primary row + highest secondary/other row as two crisp mini bars
+        uint8_t secondIdx = 1;
+        for (uint8_t k = 2; k < v.rowCount; k++) {
+          if (v.rows[k].pct > v.rows[secondIdx].pct) secondIdx = k;
+        }
+        drawBar(g, x + 9, y + 56, cw - 18, 5, v.rows[0], now, COL_CARD);
+        drawBar(g, x + 9, y + 69, cw - 18, 5, v.rows[secondIdx], now, COL_CARD);
+      }
+    }
+    g_staleDim = false;
+  }
+
+  drawFooter(g, st, cfg, nullptr, nowMs, now);
+}
+
+static void drawClockView(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg,
+                          uint32_t nowMs, uint32_t now) {
+  bool linkLost = (nowMs - st.lastFrameMillis) > LINK_TIMEOUT_MS;
+  bool anyStale = false;
+  for (uint8_t i = 0; i < st.providerCount; i++) {
+    if (st.providers[i].stale) anyStale = true;
+  }
+  uint16_t dot = linkLost ? COL_RED : anyStale ? COL_ORANGE : COL_GREEN;
+  g.fillSmoothCircle(W - 14, 14, 3, C(dot), C(COL_BG));
+  if (linkLost) {
+    text(g, F_TINY, L_BASELINE, COL_RED, COL_BG, "Mac 未連線", PAD, 18);
+  }
+
+  // Giant digital clock
+  char clock[8] = "--:--";
+  long day;
+  int hh, mm;
+  if (now > 0 && localParts(now, st.tzOffsetMin, day, hh, mm)) {
+    snprintf(clock, sizeof(clock), "%02d:%02d", hh, mm);
+  }
+  text(g, F_NUM_60, C_BASELINE, COL_TEXT, COL_BG, clock, W / 2, 82);
+
+  // Date & weekday
+  static const char* const WD[] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+  int mon, mday, wday;
+  if (now > 0 && localDateParts(now, st.tzOffsetMin, mon, mday, wday)) {
+    char dateStr[24];
+    snprintf(dateStr, sizeof(dateStr), "%02d/%02d  %s", mon, mday, WD[wday]);
+    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, dateStr, W / 2, 108);
+  }
+
+  g.drawFastHLine(14, 120, W - 28, C(COL_LINE));
+
+  // Up to 4 compact provider usage bars in the bottom half
+  uint8_t shown = st.providerCount < 4 ? st.providerCount : 4;
+  for (uint8_t i = 0; i < shown; i++) {
+    const ProviderView& v = st.providers[i];
+    int y = 143 + i * 24;
+    g_staleDim = v.stale && !v.error[0];
+    g.fillSmoothCircle(16, y - 4, 3, C(accentFor(v.name)), C(COL_BG));
+    text(g, F_TINY, L_BASELINE, COL_MUTED, COL_BG, shortProviderName(v.name), 25, y);
+
+    if (v.error[0]) {
+      g_staleDim = false;
+      text(g, F_TINY, R_BASELINE, COL_RED, COL_BG, "錯誤", W - 12, y);
+    } else if (v.rowCount > 0) {
+      const UsageRow& top = v.rows[topRowIndex(v)];
+      drawBar(g, 84, y - 8, 102, 7, top, now, COL_BG);
+      char pctStr[8];
+      snprintf(pctStr, sizeof(pctStr), "%d%%", (int)(top.pct + 0.5f));
+      text(g, F_TINY, R_BASELINE, levelColor(top.pct), COL_BG, pctStr, W - 12, y);
+    }
+    g_staleDim = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t nowMs) {
@@ -600,29 +947,36 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
 
   const uint32_t now = stateNowEpoch(st, nowMs);
   const uint32_t syncAgeSec = st.syncEpoch > 0 ? (nowMs - st.syncMillis) / 1000UL : 0;
-  const ProviderView& v = st.providers[st.active < st.providerCount ? st.active : 0];
+
+  if (cfg.style == STYLE_CLOCK) {
+    drawClockView(g, st, cfg, nowMs, now);
+    drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
+    return;
+  }
+  if (cfg.style == STYLE_DASHBOARD || (cfg.style == STYLE_MIX && st.active == 0)) {
+    drawDashboardView(g, st, cfg, nowMs, now, syncAgeSec);
+    drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
+    return;
+  }
+
+  uint8_t idx = (cfg.style == STYLE_MIX && st.active > 0) ? (uint8_t)(st.active - 1) : st.active;
+  if (idx >= st.providerCount) idx = 0;
+  const ProviderView& v = st.providers[idx];
   g_staleDim = v.stale && !v.error[0];
   drawHeader(g, v.name, now, st.tzOffsetMin);
 
   if (v.error[0]) {
     g_staleDim = false;
     drawError(g, v.error, v.hint);
-  } else if (v.rowCount == 0) {
-    text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
-  } else if (v.rowCount == 1) {
-    drawRing(g, v.rows[0], now, st.tzOffsetMin, syncAgeSec);
-  } else if (v.rowCount == 2) {
-    for (uint8_t i = 0; i < 2; i++) {
-      drawRow(g, PAD, CONTENT_W, 44 + i * 86, v.rows[i], now, st.tzOffsetMin, syncAgeSec, true);
-    }
-    g.drawFastHLine(PAD, 126, CONTENT_W, C(COL_LINE));
+  } else if (cfg.style == STYLE_DIALS) {
+    drawDialsContent(g, v, now, st.tzOffsetMin, syncAgeSec);
+  } else if (cfg.style == STYLE_BIG) {
+    drawBigContent(g, v, now, syncAgeSec);
   } else {
-    for (uint8_t i = 0; i < v.rowCount && i < 3; i++) {
-      drawRow(g, PAD, CONTENT_W, 42 + i * 57, v.rows[i], now, st.tzOffsetMin, syncAgeSec, false);
-    }
+    drawClassicContent(g, v, now, st.tzOffsetMin, syncAgeSec);
   }
 
-  drawFooter(g, st, v, nowMs, now);
+  drawFooter(g, st, cfg, &v, nowMs, now);
   drawAlertBorder(g, providerAlertLevel(v, cfg), nowMs);
   g_staleDim = false;
 }

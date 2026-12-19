@@ -35,19 +35,23 @@ except ImportError:
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UI_SOURCES = [os.path.join(ROOT, "firmware", "src", "ui.cpp")]
 BRIDGE = os.path.join(ROOT, "mac", "ai_usage_bridge.py")
+HOOK_SCRIPT = os.path.join(ROOT, "mac", "claude_hook.py")
 OUT_DIR = os.path.join(ROOT, "firmware", "src", "fonts")
 
 THIN_SPACE = " "  # drawn instead of ' ' (see prep() in ui.cpp)
 ASCII = "".join(chr(c) for c in range(0x21, 0x7F))
 DIGITS = "0123456789"
+CLOCK_DIGITS = "0123456789:-"
 
 # (C symbol, weight, pixel size, character set)
 FONTS = [
     ("FONT_TITLE_22", "Bold", 22, "text"),
     ("FONT_LABEL_16", "Bold", 16, "text"),
     ("FONT_SMALL_15", "Bold", 15, "text"),   # bold reads better on the small panel
-    ("FONT_NUM_28", "Bold", 28, "digits"),
-    ("FONT_NUM_48", "Bold", 48, "digits"),
+    ("FONT_TINY_13",  "Bold", 13, "text"),   # compact v2 cards / 4-row / dials
+    ("FONT_NUM_28",   "Bold", 28, "digits"),
+    ("FONT_NUM_48",   "Bold", 48, "digits"),
+    ("FONT_NUM_60",   "Bold", 60, "clock"),  # big mode & desk clock
 ]
 
 OFL_HEADER = (
@@ -78,6 +82,10 @@ def collect_extra_chars():
     with open(BRIDGE, encoding="utf-8") as f:
         for lit in display_block(f.read()):
             chars.update(c for c in lit if ord(c) > 0x7E)
+    if os.path.isfile(HOOK_SCRIPT):
+        with open(HOOK_SCRIPT, encoding="utf-8") as f:
+            for lit in string_literals_cpp(f.read()):
+                chars.update(c for c in lit if ord(c) > 0x7E)
     bad = [c for c in chars if ord(c) > 0xFFFF]
     if bad:
         sys.exit("超出基本多文種平面的字元無法使用：%r" % bad)
@@ -149,7 +157,12 @@ def main():
         path = os.path.join(os.path.expanduser(args.fonts_dir), "NotoSansTC-%s.otf" % weight)
         if not os.path.isfile(path):
             sys.exit("找不到字型檔：%s" % path)
-        chars = (ASCII + "".join(extra) if kind == "text" else DIGITS) + THIN_SPACE
+        if kind == "text":
+            chars = ASCII + "".join(extra) + THIN_SPACE
+        elif kind == "clock":
+            chars = CLOCK_DIGITS + THIN_SPACE
+        else:
+            chars = DIGITS + THIN_SPACE
         data, count = render_vlw(path, size, chars)
         fname = symbol.lower() + ".h"
         desc = "Noto Sans TC %s, %d px, %d glyphs" % (weight, size, count)

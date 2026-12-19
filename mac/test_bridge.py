@@ -331,5 +331,44 @@ class TestSpec7ClaudeHooksAndIpc(unittest.TestCase):
         self.assertEqual(removed, existing)
 
 
+class TestSpec8V2StylesAndFourRows(unittest.TestCase):
+    def test_demo_has_four_providers_and_fits_frame_limit(self):
+        import json
+
+        provs = bridge.demo_providers()
+        self.assertEqual(len(provs), 4)
+        agy = [p for p in provs if p["name"] == "Antigravity"][0]
+        self.assertEqual(len(agy["rows"]), 4)
+        frame = bridge.build_frame(provs, 10)
+        self.assertEqual(len(frame["providers"]), 4)
+        raw = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
+        self.assertLess(len(raw), bridge.MAX_FRAME_BYTES)
+
+    def test_antigravity_keeps_all_four_windows(self):
+        import json
+
+        sample = [{
+            "provider": "antigravity",
+            "usage": {
+                "updatedAt": "2026-12-18T15:34:14Z",
+                "extraRateWindows": [
+                    {"title": "Gemini 5-hour", "window": {"usedPercent": 10.7, "resetsAt": "2026-12-18T19:50:10Z", "windowMinutes": 300}},
+                    {"title": "Gemini weekly", "window": {"usedPercent": 19.7, "resetsAt": "2026-12-24T13:15:13Z", "windowMinutes": 10080}},
+                    {"title": "Claude/GPT 5-hour", "window": {"usedPercent": 9.3, "resetsAt": "2026-12-18T20:32:34Z", "windowMinutes": 300}},
+                    {"title": "Claude/GPT weekly", "window": {"usedPercent": 4.6, "resetsAt": "2026-12-25T15:32:34Z", "windowMinutes": 10080}},
+                ],
+            },
+        }]
+        fake_proc = mock.Mock(returncode=0, stdout=json.dumps(sample).encode("utf-8"), stderr=b"")
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            entry = bridge.fetch_provider("/opt/homebrew/bin/codexbar", "antigravity")
+        self.assertEqual(entry["error"], "")
+        self.assertEqual(len(entry["rows"]), 4)
+        self.assertEqual(entry["rows"][3]["label"], "Claude/GPT 每週")
+
+    def test_all_six_styles_registered(self):
+        self.assertEqual(set(bridge.UI_STYLES), {"classic", "dashboard", "dials", "big", "clock", "mix"})
+
+
 if __name__ == "__main__":
     unittest.main()

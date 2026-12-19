@@ -6,6 +6,11 @@
 
 ## 階段摘要
 
+- **2026-12-19（v2.0.0 全數功能程式碼實作與本地編譯／單元測試完成）**
+  - 完成 `SPEC-1`～`SPEC-8` 全部韌體（`v2.0.0`）與 Mac 端（`v2.0.0`）實作、重新產生 136 個繁中字元＋7 套字型（含 `FONT_TINY_13` 與 `FONT_NUM_60`）。
+  - PlatformIO 編譯全數通過：Flash `607,350 / 1,310,720 bytes`（46.3%）、RAM `22,936 / 327,680 bytes`（7.0%）。
+  - Mac 端 18 項單元測試（`mac/test_bridge.py`）全數通過。
+  - **待使用者同意**：燒錄韌體至 `/dev/cu.usbmodem112401`（`CLAUDE.md` 絕對規則 4）與寫入 `~/.claude/settings.json` hooks；同意後執行實機截圖與逐項驗收。
 - **2026-12-18（Step 1 & 2：需求核實、風險排查與 v2 介面規劃）**
   - 完成現有程式碼（韌體 v1.3.0 / Mac bridge v1.2.1）、PlatformIO 編譯容量、CodexBar 0.87.0 實機輸出、`HWCDC.cpp` 驅動源碼、`sd2-ai-usage.log` 歷史斷線紀錄與 Apple Silicon macOS 電源／鎖定偵測驗證。
   - 撰寫 [docs/SPEC.md](SPEC.md) 與互動式 240×240 v2 介面預覽，等待使用者確認範圍、介面風格與依賴授權後開始實作。

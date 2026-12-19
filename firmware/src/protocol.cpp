@@ -101,10 +101,15 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
   if (!st.hasData) st.lastRotateMillis = nowMs;
   st.hasData = true;
   st.lastFrameMillis = nowMs;
-  if (st.active >= st.providerCount) st.active = 0;
+  uint8_t pages = virtualPageCount(st, cfg);
+  if (pages == 0 || st.active >= pages) st.active = 0;
 
   if (jumpTarget >= 0 && (uint8_t)jumpTarget < st.providerCount) {
-    st.active = (uint8_t)jumpTarget;
+    if (cfg.style == STYLE_MIX) {
+      st.active = (uint8_t)(jumpTarget + 1);
+    } else if (cfg.style != STYLE_DASHBOARD && cfg.style != STYLE_CLOCK) {
+      st.active = (uint8_t)jumpTarget;
+    }
     st.lastRotateMillis = nowMs;
     uint32_t holdMs = (uint32_t)st.rotateSec * 2000UL;
     if (holdMs < 20000UL) holdMs = 20000UL;
@@ -172,6 +177,20 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
     if (v > 3600) v = 3600;
     changed |= ((uint16_t)v != cfg.idleOffSec);
     cfg.idleOffSec = (uint16_t)v;
+  }
+  if (doc["style"].is<const char*>()) {
+    const char* s = doc["style"] | "";
+    uint8_t v = STYLE_COUNT;
+    if (strcmp(s, "classic") == 0)        v = STYLE_CLASSIC;
+    else if (strcmp(s, "dashboard") == 0) v = STYLE_DASHBOARD;
+    else if (strcmp(s, "dials") == 0)     v = STYLE_DIALS;
+    else if (strcmp(s, "big") == 0)       v = STYLE_BIG;
+    else if (strcmp(s, "clock") == 0)     v = STYLE_CLOCK;
+    else if (strcmp(s, "mix") == 0)       v = STYLE_MIX;
+    if (v < STYLE_COUNT) {
+      changed |= (v != cfg.style);
+      cfg.style = v;
+    }
   }
   return changed;
 }

@@ -8,7 +8,7 @@
 #define BOARD_ID   "sd2-c3"
 
 static const uint8_t MAX_PROVIDERS = 6;
-static const uint8_t MAX_ROWS = 3;
+static const uint8_t MAX_ROWS = 4;  // SPEC-8 / B3: supports all 4 Antigravity quotas
 
 // Mac bridge is considered gone when no frame arrived for this long.
 // The bridge re-sends its last frame every 30 s.
@@ -35,6 +35,27 @@ struct ProviderView {
   UsageRow rows[MAX_ROWS];
 };
 
+enum UiStyle : uint8_t {
+  STYLE_CLASSIC   = 0,  // single-provider detailed bars/ring + pace
+  STYLE_DASHBOARD = 1,  // 2x2 four-provider overview grid
+  STYLE_DIALS     = 2,  // twin / quad circular arc gauges
+  STYLE_BIG       = 3,  // large distance-readable focus number
+  STYLE_CLOCK     = 4,  // big desk clock + compact 4-provider bars
+  STYLE_MIX       = 5,  // rotates dashboard overview + each provider detail
+  STYLE_COUNT     = 6,
+};
+
+inline const char* styleName(uint8_t s) {
+  switch (s) {
+    case STYLE_DASHBOARD: return "dashboard";
+    case STYLE_DIALS:     return "dials";
+    case STYLE_BIG:       return "big";
+    case STYLE_CLOCK:     return "clock";
+    case STYLE_MIX:       return "mix";
+    default:              return "classic";
+  }
+}
+
 struct DisplayConfig {
   bool invert = true;       // ST7789 IPS panels usually need colour inversion
   uint8_t rotation = 0;     // 0..3
@@ -50,6 +71,8 @@ struct DisplayConfig {
   uint8_t critPct = 90;
   // Auto screen-off after Mac silence in seconds (0 = disabled) (SPEC-6 / E1).
   uint16_t idleOffSec = 300;
+  // UI presentation style (SPEC-8).
+  uint8_t style = STYLE_CLASSIC;
 };
 
 struct AlertBanner {
@@ -97,12 +120,38 @@ inline uint8_t providerMaxPct(const ProviderView& v) {
   return (uint8_t)(mx + 0.5f);
 }
 
+// Virtual page count for the active UI style (SPEC-8).
+inline uint8_t virtualPageCount(const AppState& st, const DisplayConfig& cfg) {
+  if (!st.hasData || st.providerCount == 0) return 0;
+  if (cfg.style == STYLE_DASHBOARD || cfg.style == STYLE_CLOCK) return 1;
+  if (cfg.style == STYLE_MIX) return (uint8_t)(st.providerCount + 1);
+  return st.providerCount;
+}
+
 // 0 = normal, 1 = warning (>= warnPct), 2 = critical (>= critPct).
 inline uint8_t providerAlertLevel(const ProviderView& v, const DisplayConfig& cfg) {
   uint8_t mx = providerMaxPct(v);
   if (cfg.critPct > 0 && mx >= cfg.critPct) return 2;
   if (cfg.warnPct > 0 && mx >= cfg.warnPct) return 1;
   return 0;
+}
+
+// Effective alert level for the currently displayed page/view.
+inline uint8_t activeViewAlertLevel(const AppState& st, const DisplayConfig& cfg) {
+  if (!st.hasData || st.providerCount == 0) return 0;
+  const bool isOverview = (cfg.style == STYLE_DASHBOARD || cfg.style == STYLE_CLOCK ||
+                           (cfg.style == STYLE_MIX && st.active == 0));
+  if (isOverview) {
+    uint8_t best = 0;
+    for (uint8_t i = 0; i < st.providerCount; i++) {
+      uint8_t lv = providerAlertLevel(st.providers[i], cfg);
+      if (lv > best) best = lv;
+    }
+    return best;
+  }
+  uint8_t idx = (cfg.style == STYLE_MIX && st.active > 0) ? (uint8_t)(st.active - 1) : st.active;
+  if (idx >= st.providerCount) idx = 0;
+  return providerAlertLevel(st.providers[idx], cfg);
 }
 
 // Current UTC epoch derived from the last host sync, or 0 if never synced.
