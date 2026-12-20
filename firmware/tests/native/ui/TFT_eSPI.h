@@ -1,5 +1,6 @@
 #pragma once
-// Host-only text probe for TFT_eSPI's smooth VLW fonts. No SPI, shapes or backlight.
+// Host-only probe for smooth VLW text and dial arcs. No SPI or backlight.
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -81,7 +82,20 @@ struct TFT_eSPI {
   template<class... A> void drawFastHLine(A...) {}
   template<class... A> void drawRect(A...) {}
   template<class... A> void drawRoundRect(A...) {}
-  template<class... A> void drawSmoothArc(A...) {}
+  void drawSmoothArc(int cx, int cy, int r, int ir, int start, int end, int, int, bool round) {
+    if (!round) return;
+    // Sweep a round brush from the first cap through the last. Overlapping
+    // progress and track strokes are intentional, only text checks this mask.
+    const double mid = (r + ir) / 2.0, radius = (r - ir) / 2.0;
+    for (int angle = start; angle <= end; ++angle) {
+      const double x = cx - mid * std::sin(angle * DEG_TO_RAD);
+      const double y = cy + mid * std::cos(angle * DEG_TO_RAD);
+      for (int j = int(y - radius); j <= y + radius; ++j)
+        for (int i = int(x - radius); i <= x + radius; ++i)
+          if (i >= 0 && i < 240 && j >= 0 && j < 240 && std::hypot(i-x, j-y) <= radius)
+            ink[j][i] = true;
+    }
+  }
   template<class... A> void fillRect(A...) {}
   template<class... A> void fillSmoothCircle(A...) {}
   template<class... A> void fillSmoothRoundRect(A...) {}

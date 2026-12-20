@@ -408,9 +408,9 @@ static void drawRow4(TFT_eSPI& g, int x, int w, int y0, const UsageRow& row, uin
 static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
                      uint32_t sampleAgeSec) {
   const int cx = W / 2;
-  const int cy = 110;
-  const int r = 60;
-  const int ir = 49;
+  const int cy = 102;
+  const int r = 64;
+  const int ir = 55;
   const uint32_t a0 = 40;   // angles run clockwise from 6 o'clock
   const uint32_t a1 = 320;  // leaves an 80 degree gap at the bottom
 
@@ -431,13 +431,16 @@ static void drawRing(TFT_eSPI& g, const UsageRow& row, uint32_t now, int32_t tz,
   }
 
   char num[8];
-  snprintf(num, sizeof(num), "%d", displayPct(row.pct));
+  const int pct = displayPct(row.pct);
+  snprintf(num, sizeof(num), "%d", pct);
   int nw = textW(g, F_NUM_XL, num);
-  int pw = textW(g, F_TITLE, "%");
+  const Font percentFont = pct == 100 ? F_SMALL : F_TITLE;
+  int pw = textW(g, percentFont, "%");
   int x0 = cx - (nw + 2 + pw) / 2;
-  text(g, F_NUM_XL, L_BASELINE, COL_TEXT, COL_BG, num, x0, cy + 14);
-  text(g, F_TITLE, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 2, cy + 14);
-  text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_BG, row.label, cx, cy + 36);
+  text(g, F_NUM_XL, L_BASELINE, COL_TEXT, COL_BG, num, x0, cy + 17);
+  text(g, percentFont, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 2, cy + 17);
+  // Keep long labels below the rounded ends, clear of the pace marker.
+  text(g, F_SMALL, C_BASELINE, COL_MUTED, COL_BG, row.label, cx, 169);
 
   char pace[40] = "";
   uint16_t paceCol = COL_DIM;
@@ -766,14 +769,14 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
     for (uint8_t i = 0; i < v.rowCount && i < 4; i++) {
       const UsageRow& r = v.rows[i];
       int cx = (i % 2 == 0) ? 64 : 176;
-      int cy = (i < 2) ? 84 : 168;
+      int cy = (i < 2) ? 74 : 158;
       drawMiniArc(g, cx, cy, 31, 24, r, now);
       char num[12];
       snprintf(num, sizeof(num), "%d%%", displayPct(r.pct));
       text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, num, cx, cy + 5);
       char sl[20];
       shortRowLabel(sl, sizeof(sl), r.label);
-      text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 22);
+      text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 43);
     }
   }
 }

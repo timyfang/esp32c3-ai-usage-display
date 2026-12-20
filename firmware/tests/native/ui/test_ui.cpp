@@ -50,6 +50,10 @@ int main() {
     {"label":"每週額度","pct":46,"reset":1800432000,"pr":true,"pe":190800}]})";
   check("classic/2", STYLE_CLASSIC, pair, {"5天", "約2天5時用完", "餘裕9%"});
   check("dials", STYLE_DIALS, pair, {"22", "46", "5h"});
+  check("dials/4", STYLE_DIALS, R"({"name":"Antigravity","rows":[
+    {"label":"Gemini 5 小時","pct":11},{"label":"Gemini 每週","pct":20},
+    {"label":"Claude/GPT 5 小時","pct":9},{"label":"Claude/GPT 每週","pct":5}]})",
+    {"G5h","G週","3P5h","3P週"});
   check("big", STYLE_BIG, pair, {"46", "約2天5時用完"});
   check("clock", STYLE_CLOCK, pair, {"Claude", "46%", "週"});
   check("mix/overview", STYLE_MIX, pair, {"總覽", "Claude", "46"});
@@ -65,7 +69,7 @@ int main() {
     {"label":"Gemini 每週","pct":99.6,"reset":1800302400,"pr":true,"pe":1214}]})",
     {"99|%", "約20分用完"});
   check("exhausted", STYLE_CLASSIC, R"({"name":"Antigravity","rows":[
-    {"label":"Gemini 每週","pct":100,"pr":true,"pe":0}]})", {"額度已用盡"});
+    {"label":"Gemini 每週","pct":100,"pr":true,"pe":0}]})", {"100|%", "Gemini每週", "額度已用盡"});
   check("ping", STYLE_BIG, R"({"name":"Claude","rows":[
     {"label":"每週額度","pct":75,"reset":1800007200,"pr":true,"pe":600}]})",
     {"約8分用完"}, 0, 120);
