@@ -1,8 +1,29 @@
 # ESP32-C3 AI 用量顯示器（SD2 AI Usage）
 
-把桌上的 SD2「ESP32-C3 小電視」方塊，改造成 AI 方案用量顯示器。Claude、ChatGPT（Codex）、Gemini、GitHub Copilot、Cursor、Antigravity 的 5 小時額度、每週額度和重置倒數，全部以繁體中文顯示，每 10 秒自動換頁。
+把 SD2「ESP32-C3 小電視」接上 Mac，就能在桌上查看 AI 方案用了多少、何時重置，以及照目前速度會不會提前用完。支援 Claude、ChatGPT（Codex）、Gemini、GitHub Copilot、Cursor 和 Antigravity。
 
-## 第一代畫面（v1.3.0）
+## v2.0.0 實機截圖
+
+| 詳細用量 · `classic` | 四格總覽 · `dashboard` | 圓錶 · `dials` |
+| :---: | :---: | :---: |
+| ![Claude 三列用量、重置倒數和用完預估](docs/images/v2/classic.png) | ![同時查看 Claude、GPT、AGY 和 Copilot 的用量](docs/images/v2/dashboard.png) | ![Antigravity 的四個圓錶與時間刻度](docs/images/v2/dials.png) |
+| 逐列查看餘裕與用完預估 | 同時比較最多四個服務 | 用白點對照已過的時間 |
+
+| 遠距大字 · `big` | 桌面時鐘 · `clock` | 混合輪播 · `mix` |
+| :---: | :---: | :---: |
+| ![Claude 用量最高的額度達 91%，顯示紅框警示](docs/images/v2/big.png) | ![時間、日期和四個服務的用量條](docs/images/v2/clock.png) | ![混合輪播切到 Antigravity 詳情，列出四條額度](docs/images/v2/mix.png) |
+| 放大目前服務用量最高的額度 | 看時間也能掌握用量 | 依序顯示總覽與各服務詳情 |
+
+以上是從 SD2 的 240 × 240 畫面緩衝區擷取的 PNG，用量採用示範資料。
+
+安裝 v2.0.0 後，在專案資料夾執行下列指令就能切換到四格總覽。將 `dashboard` 換成上表任一代號即可切換介面，無須重新燒錄。預設為 `classic`，每 10 秒換頁。
+
+```bash
+python3 mac/ai_usage_bridge.py --style dashboard
+```
+
+<details>
+<summary>查看第一代畫面（v1.3.0）</summary>
 
 | 開機 | Claude | ChatGPT | Antigravity | Copilot |
 | :---: | :---: | :---: | :---: | :---: |
@@ -11,18 +32,21 @@
 
 <sub>都是 2026-12-10 用 `--screenshot` 從方塊直接抓下來的實機畫面。Claude 和 Antigravity 是真實用量，ChatGPT 和 Copilot 是示範資料。</sub>
 
+</details>
+
 ## 特色
 
 - **繁體中文介面**：Noto Sans TC 反鋸齒粗體字，純黑背景配高亮度文字，小螢幕上也看得清楚。
-- **版面自動切換**：依額度數量自動選版面，3 條用緊湊列表、2 條用寬鬆的兩列、1 條用圓環儀表。
+- **自動排版**。詳細頁會依額度數量切換圓環或列表，最多顯示四條額度。
+- **用量警示**。預設達 80% 顯示橘框，達 90% 顯示紅框。剛跨過門檻時，輪播會跳到對應服務並延長停留時間。
 - **一眼看懂進度**：
   - 進度條依用量變色（綠 → 黃 → 橘 → 紅）。
   - 白色刻度代表這個週期的時間已經過了多少，彩色條超過白線，就是用得比時間走得快。
   - 重置時間用倒數和當地時間兩種方式顯示，例如「2 小時 13 分後重置」「今天 11:51」「週四 18:00」。
-- **安全**：方塊不連 Wi-Fi，也不存任何帳號或金鑰。登入資料都留在你的 Mac 上，經過 USB 只傳百分比和時間。
+- **USB 連線**。登入資料留在 Mac 上。方塊透過 USB 接收用量、時間、顯示設定與選用的事件提醒，無須連上 Wi-Fi。
 - **不用碰方塊**：方塊沒有按鍵，換頁、亮度、顏色、方向都從 Mac 設定。
 - **可以截圖**：`--screenshot` 把方塊畫面存成 PNG，方便除錯或分享。
-- **夜間關螢幕**：`--night 23:00-07:00` 設定每天關螢幕的時段。方塊自己計時，Mac 睡著了也會照時間關、照時間開。
+- **自動關屏**。可設定夜間時段，也能在 Mac 鎖定或關閉螢幕時同步關閉方塊背光。
 
 ## 運作方式
 
@@ -30,7 +54,7 @@
 AI 服務 ──► CodexBar（Mac 選單列 App，負責登入與讀取用量）
               │  codexbar usage --json
               ▼
-         mac/ai_usage_bridge.py（背景程式，每 3 分鐘讀一次，每 30 秒重送）
+         mac/ai_usage_bridge.py（預設每 3 分鐘讀取用量，每 30 秒保活）
               │  USB（JSON，一行一則）
               ▼
          SD2 方塊（firmware/，ESP32-C3 + 240×240 ST7789）
@@ -142,7 +166,7 @@ bash firmware/flash.sh
 python3 mac/ai_usage_bridge.py --demo --once
 ```
 
-方塊會輪流顯示三頁示範資料：Claude（三條）、ChatGPT（兩列）、Copilot（圓環）。Claude 的第三條只是用來檢查顏色，實際用量是 CodexBar 回報幾條就顯示幾條。畫面不對的話，照下表調整。設定會同時存進方塊和 `mac/config.json`，重新開機也會保留：
+預設的 `classic` 介面會輪播四頁示範資料，依序為 Claude（三列）、ChatGPT（兩列）、Antigravity（四列）和 Copilot（圓環）。實際顯示的額度取決於 CodexBar 回報的資料。可依下表調整顯示設定，設定會存入方塊和 `mac/config.json`。
 
 | 你看到的 | 指令 |
 | --- | --- |
@@ -170,6 +194,12 @@ bash mac/install.sh claude codex                                  # 服務代號
 
 ## 畫面說明
 
+| 暫離 | 連續讀取失敗 | Claude Code 提醒 |
+| :---: | :---: | :---: |
+| ![ChatGPT 暫離，保留上次用量並標示資料時間](docs/images/v2/stale.png) | ![網路連線逾時，提示檢查網路並自動重試](docs/images/v2/timeout.png) | ![Claude 等待許可的彈窗和剩餘秒數](docs/images/v2/permission.png) |
+
+這三張實機截圖使用測試事件。已有成功讀取的資料時，前兩次失敗會保留舊數字並將畫面變暗，第三次才顯示錯誤和處理方式。讀取成功後會自動恢復。Claude Code 提醒需另外啟用 Hooks，可先用 `--preview-claude-hooks` 預覽設定差異。
+
 | 位置 | 意思 |
 | --- | --- |
 | 標題左邊的色條 | 服務的代表色（Claude 橘、ChatGPT 綠、Copilot 紫……） |
@@ -178,7 +208,7 @@ bash mac/install.sh claude codex                                  # 服務代號
 | 白色刻度（圓環上是白點） | 這個額度週期已經過了多少時間；彩色超過白色，代表用得比時間快 |
 | 「2 小時 13 分後重置」 | 離重置還有多久 |
 | 「今天 11:51」「週四 18:00」 | 重置的當地時間 |
-| 底部圓點與文字 | 綠：資料新鮮；橘：超過 15 分鐘沒更新；紅「Mac 未連線」：超過 2 分鐘沒收到 Mac 的資料 |
+| 底部圓點與文字 | 綠點表示資料正常，橘點表示暫離或超過 15 分鐘沒更新，紅字「Mac 未連線」表示超過 2 分鐘沒收到 Mac 的資料 |
 | 右下角 | 頁面指示，目前這一頁是該服務顏色的長條 |
 | 「無法讀取用量」 | 訊息來自 CodexBar，多半是登入過期，請在 CodexBar 重新登入 |
 
@@ -191,6 +221,11 @@ python3 mac/ai_usage_bridge.py --check                              # 檢查 Cod
 python3 mac/ai_usage_bridge.py --providers claude,codex,copilot --save   # 改顯示的服務
 python3 mac/ai_usage_bridge.py --rotate-seconds 15 --save           # 每頁停留秒數（0 = 不換頁）
 python3 mac/ai_usage_bridge.py --poll-seconds 300 --save            # 多久讀一次用量（最少 60 秒）
+python3 mac/ai_usage_bridge.py --style mix                          # 輪播總覽與各服務詳情
+python3 mac/ai_usage_bridge.py --style classic                      # 回到預設詳細頁
+python3 mac/ai_usage_bridge.py --warn-pct 80 --crit-pct 90         # 橘框與紅框門檻
+python3 mac/ai_usage_bridge.py --sleep-with-mac on --save          # 跟隨 Mac 鎖定或關屏
+python3 mac/ai_usage_bridge.py --idle-off 300                       # 斷訊 300 秒後關背光
 python3 mac/ai_usage_bridge.py --night 23:00-07:00                  # 每天 23:00 關螢幕、07:00 開啟
 python3 mac/ai_usage_bridge.py --night off                          # 取消夜間關螢幕
 python3 mac/ai_usage_bridge.py --screenshot ~/Desktop/cube.png      # 把方塊畫面存成 PNG
@@ -204,8 +239,8 @@ tail -n 30 ~/Library/Logs/sd2-ai-usage.log                          # 看背景�
 
 `--night 關閉時間-開啟時間` 設定每天關螢幕的時段，用 Mac 的當地時間，可以跨過午夜（例如 `23:00-07:00`），也可以是白天的時段（例如 `13:00-14:00`）。設定會存進方塊和 `mac/config.json`，`--check` 會顯示目前的時段。
 
-- 時段內只關背光，不會關機：資料照常接收，時間一到就亮起來並顯示最新的畫面。
-- 方塊用 Mac 上次送來的時間自己計時，所以 Mac 睡著或關機時也會照時間關、照時間開。
+- 夜間只關背光，方塊仍會依 Mac 上次同步的時間計時。
+- v2.0.0 也會檢查 Mac 鎖定、關屏和斷訊狀態。夜間時段結束時，若 Mac 仍鎖定或已斷訊達設定時間，背光會保持關閉。
 - 方塊剛通電、還沒收到 Mac 的時間之前，不知道現在幾點，會先保持亮著，連上 Mac 後才開始照時段開關。
 - 需要韌體 1.2.0 以上。
 
@@ -263,7 +298,7 @@ Mac 和方塊之間每行傳一個 JSON 物件，115200 baud，走 USB CDC：
    "rows":[{"label":"5 小時額度","pct":37.5,"reset":1765190000,"win":300}]}]}
 ```
 
-另外還有 `hello`（握手）、`config`（顯示設定）、`snap`（截圖）三種訊息，詳見 `firmware/src/protocol.h`。
+其他訊息包括 `hello`（握手）、`config`（顯示設定）、`snap`（截圖）、`ping`（心跳）、`screen`（開關螢幕）和 `alert`（提醒），詳見 [protocol.h](firmware/src/protocol.h)。
 
 ### 腳位（取自 C3 電路圖）
 
