@@ -164,7 +164,7 @@
 - **韌體彈窗**：全螢幕高對比提示卡（橘/青/綠閃爍框＋標題＋專案/工具名＋剩餘秒數），同樣尊重夜間與 E1 鎖屏不亮背光。
 
 **驗收標準**：
-- [ ] `SPEC-7.1` 透過測試指令推送 `perm` / `ask` / `done` / `clear` 到 socket，方塊 <200ms 切出彈窗並可被 `clear` 或 TTL 關閉，`--screenshot` 確認無亂碼方框。
+- [x] `SPEC-7.1` 透過測試指令推送 `perm` / `ask` / `done` / `clear` 到 socket，方塊 <200ms 切出彈窗並可被 `clear` 或 TTL 關閉，`--screenshot` 確認無亂碼方框。
 - [x] `SPEC-7.2` 停止背景程式時執行 `claude_hook.py`，在 <0.5s 內以 exit code 0 結束（不阻塞 Claude Code）。
 - [ ] `SPEC-7.3` 經使用者同意安裝 hooks 後，實際在 Claude Code 觸發需要許可時，方塊即時顯示提醒，核准後自動消失。
 
