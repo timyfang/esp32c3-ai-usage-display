@@ -967,10 +967,16 @@ class Cube:
 
     def wait_for(self, msg_type, timeout):
         deadline = time.time() + timeout
+        probe_ack = msg_type == "ack"
         while time.time() < deadline:
             for m in self.read_messages(min(0.3, max(0.0, deadline - time.time()))):
                 if m.get("type") == msg_type:
                     return m
+            # macOS can hold a short USB reply until the next transfer. Prompt
+            # it once without replaying a usage update or restarting an alert.
+            if probe_ack and time.time() < deadline:
+                self.send(build_ping())
+                probe_ack = False
         return None
 
 

@@ -16,6 +16,40 @@ import ai_usage_bridge as bridge
 
 
 class TestSpec1UsbRecovery(unittest.TestCase):
+    def test_delayed_ack_is_released_by_one_ping(self):
+        cube = bridge.Cube("/mock")
+        ack = {"type": "ack", "providers": 4}
+        with mock.patch.object(cube, "send") as send, \
+             mock.patch.object(cube, "read_messages", side_effect=[[], [ack, {"type": "pong"}]]):
+            self.assertEqual(cube.wait_for("ack", 3), ack)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0]["type"], "ping")
+
+    def test_pong_alone_cannot_confirm_usage(self):
+        cube = bridge.Cube("/mock")
+        clock = [0.0]
+
+        def read(timeout):
+            clock[0] += timeout
+            return [{"type": "pong"}]
+
+        with mock.patch.object(cube, "send") as send, \
+             mock.patch.object(cube, "read_messages", side_effect=read), \
+             mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
+            self.assertIsNone(cube.wait_for("ack", 1))
+            self.assertEqual(clock[0], 1)
+            send.assert_called_once()
+
+    def test_no_probe_for_prompt_ack_or_unidentified_device(self):
+        cube = bridge.Cube("/mock")
+        with mock.patch.object(cube, "send") as send, \
+             mock.patch.object(cube, "read_messages", side_effect=[
+                 [{"type": "ack"}], [], [{"type": "hello"}],
+             ]):
+            self.assertEqual(cube.wait_for("ack", 3), {"type": "ack"})
+            self.assertEqual(cube.wait_for("hello", 3), {"type": "hello"})
+            send.assert_not_called()
+
     def test_auto_recovery_does_not_reset_multiple_boards(self):
         ports = ["/mock/A", "/mock/B"]
         with mock.patch.object(bridge, "candidate_ports", return_value=ports), \
