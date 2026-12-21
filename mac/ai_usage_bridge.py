@@ -44,7 +44,7 @@ import tty
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "2.0.0"
+VERSION = "2.2.0"
 BOARD_ID = "sd2-c3"
 ESPRESSIF_VID = 0x303A
 ESPRESSIF_USB_JTAG_PID = 0x1001
@@ -63,6 +63,7 @@ LOG_MAX_BYTES = 512 * 1024  # 512 KB per file (SPEC-2 / A5)
 LOG_BACKUP_COUNT = 2
 
 UI_STYLES = ("classic", "dashboard", "dials", "big", "clock", "mix")
+PAGE_STYLES = ("classic", "dials", "big")  # layouts that show a single provider (SPEC-8.4)
 DEFAULT_CONFIG = {
     "providers": ["claude"],
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
@@ -70,7 +71,9 @@ DEFAULT_CONFIG = {
     "stale_grace_polls": 3,  # consecutive failures before showing error screen (SPEC-2 / A2)
     "sleep_with_mac": True,  # turn cube screen off when Mac locks / display sleeps (SPEC-6 / E1)
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
-    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end / warn_pct / crit_pct / idle_off_sec / style
+    "page_styles": {},       # per-provider layout, e.g. {"antigravity": "dials"} (firmware 2.1.0+)
+    "reset_alert": True,     # popup when a quota used >= warn_pct resets (SPEC-9, firmware 2.2.0+)
+    "display": {},           # invert / rotation / swap_rb / brightness / bl_active_high / night_start / night_end / warn_pct / crit_pct / alert_grace_min / idle_off_sec / style
 }
 
 # --- display strings (zh-TW) begin -----------------------------------------
@@ -124,6 +127,12 @@ MSG = {
     "alert_perm": "Claude 需要許可",
     "alert_ask": "Claude 等你回覆",
     "alert_done": "Claude 任務完成",
+    # SPEC-9: quota reset popup
+    "reset_title": "{} 已重置",
+    "reset_title_many": "額度已重置",
+    "reset_one": "{} · 重置前 {}%",
+    "reset_many": "重置前 {}",
+    "reset_more": " 等",
 }
 # --- display strings (zh-TW) end -------------------------------------------
 
@@ -251,8 +260,9 @@ def load_config():
                 cfg.update(user)
         except (OSError, ValueError) as e:
             log(f"無法讀取設定檔 {CONFIG_PATH}：{e}（改用預設值）")
-    if not isinstance(cfg.get("display"), dict):
-        cfg["display"] = {}
+    for key in ("display", "page_styles"):
+        if not isinstance(cfg.get(key), dict):
+            cfg[key] = {}
     return cfg
 
 
@@ -562,6 +572,101 @@ def demo_providers():
     ]
 
 
+def with_page_styles(providers, page_styles):
+    """Adds the chosen layout to each provider entry; the input is left unchanged (SPEC-8.4)."""
+    by_name = {PROVIDERS[pid][0]: style for pid, style in page_styles.items()
+               if pid in PROVIDERS and style in PAGE_STYLES}
+    return [dict(p, style=by_name[p["name"]]) if p["name"] in by_name else p
+            for p in providers]
+
+
+RESET_MIN_ADVANCE_SECONDS = 30 * 60  # a new window moves the reset time at least this far
+RESET_MIN_DROP_PCT = 50              # without reset times, usage must fall this much
+RESET_ALERT_TTL = 15
+RESET_DETAIL_MAX_BYTES = 60          # firmware keeps 63 bytes of detail text
+RESET_ALERT_MIN_FW = (2, 2, 0)
+
+
+class ResetWatcher:
+    """Remembers each provider's last valid rows and reports quotas that reset (SPEC-9)."""
+
+    def __init__(self):
+        self.last = {}
+
+    def update(self, pid, entry, threshold):
+        """Returns [(label, pct_before)] for rows of a valid entry that reset since the last one.
+        Stale or failed readings are skipped and keep the previous baseline."""
+        if entry.get("error") or entry.get("stale") or not entry.get("rows"):
+            return []
+        rows = {}
+        for r in entry["rows"]:
+            rows[r.get("label", "")] = (float(r.get("pct") or 0), int(r.get("reset") or 0))
+        prev, self.last[pid] = self.last.get(pid), rows
+        if prev is None:
+            return []  # first reading after start: nothing to compare with
+        found = []
+        for label, (pct, reset) in rows.items():
+            if label not in prev:
+                continue
+            old_pct, old_reset = prev[label]
+            if old_pct < threshold:
+                continue
+            if old_reset and reset:
+                fresh = reset - old_reset >= RESET_MIN_ADVANCE_SECONDS and pct < old_pct
+            else:
+                fresh = old_pct - pct >= RESET_MIN_DROP_PCT
+            if fresh:
+                found.append((label, old_pct))
+        return found
+
+
+def reset_threshold(cfg):
+    """Usage a quota must have reached before its reset is worth a popup (warn_pct, else 80)."""
+    return cfg.get("display", {}).get("warn_pct") or 80
+
+
+def build_reset_alert(events):
+    """[(provider_name, label, pct_before)] -> one popup frame for all of them (SPEC-9)."""
+    names = []
+    for name, _, _ in events:
+        if name not in names:
+            names.append(name)
+    title = MSG["reset_title"].format(names[0]) if len(names) == 1 else MSG["reset_title_many"]
+    if len(events) == 1:
+        _, label, pct = events[0]
+        detail = MSG["reset_one"].format(label, int(pct))
+    else:
+        items, shown = [], 0
+        for i, (name, label, pct) in enumerate(events):
+            item = "{}{} {}%".format(name + " " if len(names) > 1 else "", label, int(pct))
+            trial = MSG["reset_many"].format(" / ".join(items + [item]))
+            more = MSG["reset_more"] if i < len(events) - 1 else ""  # room for " 等" if others follow
+            if items and len((trial + more).encode("utf-8")) > RESET_DETAIL_MAX_BYTES:
+                break
+            items.append(item)
+            shown += 1
+        detail = MSG["reset_many"].format(" / ".join(items))
+        if shown < len(events):
+            detail += MSG["reset_more"]
+    return {"type": "alert", "kind": "reset", "title": title, "detail": detail,
+            "ttl": RESET_ALERT_TTL}
+
+
+def reset_alert_to_send(cfg, cube_fw, events):
+    """The popup frame for these resets, or None when turned off or the firmware is too old."""
+    if not events or not cfg.get("reset_alert", True) or cube_fw < RESET_ALERT_MIN_FW:
+        return None
+    return build_reset_alert(events)
+
+
+def fw_version(text):
+    """'2.1.0' -> (2, 1, 0); anything unreadable is (0,)."""
+    try:
+        return tuple(int(x) for x in str(text).split("."))
+    except ValueError:
+        return (0,)
+
+
 def build_ping():
     return {
         "type": "ping",
@@ -826,18 +931,26 @@ def cmd_send_alert(cfg, kind, detail, ttl):
     if kind == "clear":
         msg = {"type": "alert", "clear": True}
     else:
-        titles = {
-            "perm": MSG["alert_perm"],
-            "ask": MSG["alert_ask"],
-            "done": MSG["alert_done"],
-        }
-        msg = {
-            "type": "alert",
-            "kind": kind,
-            "title": titles[kind],
-            "detail": detail or "sd2-ai-usage",
-            "ttl": max(3, min(300, int(ttl))),
-        }
+        if ttl is None:
+            ttl = RESET_ALERT_TTL if kind == "reset" else 30
+        if kind == "reset":
+            msg = build_reset_alert([("Claude", "5 小時額度", 92)])
+            if detail:
+                msg["detail"] = detail
+            msg["ttl"] = max(3, min(300, int(ttl)))
+        else:
+            titles = {
+                "perm": MSG["alert_perm"],
+                "ask": MSG["alert_ask"],
+                "done": MSG["alert_done"],
+            }
+            msg = {
+                "type": "alert",
+                "kind": kind,
+                "title": titles[kind],
+                "detail": detail or "sd2-ai-usage",
+                "ttl": max(3, min(300, int(ttl))),
+            }
 
     # Prefer the running bridge's IPC socket so we don't collide on the USB port.
     if os.path.exists(IPC_SOCKET_PATH):
@@ -1153,6 +1266,11 @@ def cmd_check(cfg):
         print(f"     顯示設定：{json.dumps(c)}")
         if "style" in c:
             print("     介面風格：{}  警示門檻：{}% / {}%  深睡關屏：{}s".format(c.get("style"), c.get("warn_pct"), c.get("crit_pct"), c.get("idle_off_sec")))
+        if "alert_grace_min" in c:
+            g = c.get("alert_grace_min")
+            print("     快重置降級：{}  重置提醒：{}".format(
+                "重置前 {} 分鐘降一級".format(g) if g else "關閉",
+                "開啟" if cfg.get("reset_alert", True) else "關閉"))
         if "night_start" in c:
             print("     夜間關螢幕：{}{}".format(night_text(c),
                                        "（現在是關螢幕時段）" if info.get("screen_off") else ""))
@@ -1210,6 +1328,7 @@ def cmd_once(cfg, demo):
                 print("找不到 CodexBar CLI。")
                 return 1
             providers = fetch_all(cb, cfg["providers"])
+        providers = with_page_styles(providers, cfg["page_styles"])
         cube.send(build_frame(providers, cfg["rotate_seconds"]))
         ack = cube.wait_for("ack", 3.0)
         print("已送出，方塊回覆：%s" % (json.dumps(ack) if ack else "（沒有回覆）"))
@@ -1340,6 +1459,7 @@ def cmd_screenshot(cfg, path, all_pages, demo, scale):
                     print("找不到 CodexBar CLI。")
                     return 1
                 providers = fetch_all(cb, cfg["providers"])
+            providers = with_page_styles(providers, cfg["page_styles"])
             stem, ext = os.path.splitext(path)
             for i, prov in enumerate(providers, 1):
                 cube.send(build_frame([prov], 0))  # one page, no rotation
@@ -1387,6 +1507,8 @@ def cmd_run(cfg, demo):
     sent_display = None
     ipc_sock = open_ipc_socket()
     pending_alert = None
+    resets = ResetWatcher()
+    cube_fw = (0,)
     # Only this thread owns the serial port and cache. At most one batch
     # runs in the background, even if a provider takes longer than a poll.
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="codexbar")
@@ -1419,6 +1541,7 @@ def cmd_run(cfg, demo):
                     cube, info = connect(cfg.get("port"), quiet=True)
                     if cube:
                         log("已連線到方塊 {}（韌體 {}）".format(cube.path, info.get("fw")))
+                        cube_fw = fw_version(info.get("fw"))
                         last_reason = None
                         no_reply_streak = 0
                         sent_display = None
@@ -1485,6 +1608,17 @@ def cmd_run(cfg, demo):
                         if requested == tuple(cfg["providers"]):
                             providers = [cache.apply(pid, entry)
                                          for pid, entry in zip(requested, result)]
+                            # SPEC-9: one popup for every quota that reset since the last reading.
+                            events = []
+                            for pid, entry in zip(requested, providers):
+                                for label, pct in resets.update(pid, entry, reset_threshold(cfg)):
+                                    events.append((entry["name"], label, pct))
+                                    log("額度重置：{} {}（重置前 {:.0f}%）".format(entry["name"], label, pct))
+                            frame = reset_alert_to_send(cfg, cube_fw, events)
+                            if frame:
+                                cube.send(frame)
+                            elif events and cfg.get("reset_alert", True):
+                                log("方塊韌體低於 2.2.0，沒有顯示重置提醒")
                             if now - last_poll >= poll_interval:
                                 last_poll = now  # No immediate retries after lengthy timeouts.
 
@@ -1505,12 +1639,13 @@ def cmd_run(cfg, demo):
                                           "stale": False}]
 
                     if providers:
-                        sig = frame_signature(providers, cfg["rotate_seconds"])
+                        pages = with_page_styles(providers, cfg["page_styles"])
+                        sig = frame_signature(pages, cfg["rotate_seconds"])
                         need_full = (not mac_sleeping) and (
                             (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
                         )
                         if need_full:
-                            cube.send(build_frame(providers, cfg["rotate_seconds"]))
+                            cube.send(build_frame(pages, cfg["rotate_seconds"]))
                             last_sent_sig = sig
                             last_full_send = now
                             last_send = now
@@ -1618,6 +1753,19 @@ def idle_off_val(v):
     return n
 
 
+def grace_minutes(v):
+    v = v.strip().lower()
+    if v in ("off", "0", "false", "no"):
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("請輸入分鐘數（1–120）或 off")
+    if n < 1 or n > 120:
+        raise argparse.ArgumentTypeError("範圍為 1–120 分鐘，或 off")
+    return n
+
+
 def pct_threshold(v):
     v = v.strip().lower()
     if v in ("off", "0", "false", "no"):
@@ -1629,6 +1777,28 @@ def pct_threshold(v):
     if n < 50 or n > 100:
         raise argparse.ArgumentTypeError("門檻範圍為 50–100，或 off")
     return n
+
+
+def page_style(v):
+    """`antigravity=dials` -> ("antigravity", "dials"); `=auto` follows --style again."""
+    pid, _, style = v.strip().lower().partition("=")
+    if pid not in PROVIDERS or style not in PAGE_STYLES + ("auto",):
+        raise argparse.ArgumentTypeError(
+            "格式為 服務=畫面，例如 antigravity=dials。服務：{}。畫面：{}、auto".format(
+                "、".join(PROVIDERS), "、".join(PAGE_STYLES)))
+    return pid, style
+
+
+def cmd_page_style(cfg, choices):
+    for pid, style in choices:
+        if style == "auto":
+            cfg["page_styles"].pop(pid, None)
+        else:
+            cfg["page_styles"][pid] = style
+    save_config(cfg)
+    print("已存入單頁畫面設定：{}".format(json.dumps(cfg["page_styles"])))
+    print("背景程式會在幾秒內自動套用（方塊韌體需要 2.1.0 以上）。")
+    return 0
 
 
 def main():
@@ -1654,19 +1824,26 @@ def main():
                     help="橘框警告門檻 %%（預設 80，off 關閉）")
     ap.add_argument("--crit-pct", type=pct_threshold, metavar="50-100|off",
                     help="紅框閃爍＋背光呼吸門檻 %%（預設 90，off 關閉）")
+    ap.add_argument("--alert-grace", type=grace_minutes, metavar="MIN|off",
+                    help="離重置幾分鐘內把警示降一級（預設 15，off 不降級；韌體 2.2.0 起）")
+    ap.add_argument("--reset-alert", type=on_off, metavar="on|off",
+                    help="用過警告門檻以上的額度重置時，在方塊上彈窗通知（預設 on）")
     ap.add_argument("--idle-off", type=idle_off_val, metavar="SECONDS|off",
                     help="Mac 斷訊多久後自動關方塊螢幕（預設 300 秒，off 關閉）")
     ap.add_argument("--style", choices=UI_STYLES,
                     help="介面呈現風格：" + " / ".join(UI_STYLES))
+    ap.add_argument("--page-style", type=page_style, action="append", metavar="SERVICE=STYLE",
+                    help="只改一個服務的畫面，例如 antigravity=dials（{}；auto 跟隨 --style）".format(
+                        " / ".join(PAGE_STYLES)))
     ap.add_argument("--screenshot", metavar="FILE.png", help="把方塊目前的畫面存成 PNG")
     ap.add_argument("--all-pages", action="store_true",
                     help="搭配 --screenshot：每個服務各存一張（加 --demo 用示範資料）")
     ap.add_argument("--scale", type=int, default=2, choices=[1, 2, 3, 4],
                     help="搭配 --screenshot：放大倍數（預設 2）")
-    ap.add_argument("--send-alert", choices=["perm", "ask", "done", "clear"],
-                    help="測試推送 Claude 事件彈窗（perm/ask/done/clear）")
+    ap.add_argument("--send-alert", choices=["perm", "ask", "done", "reset", "clear"],
+                    help="測試推送事件彈窗（perm/ask/done/reset/clear）")
     ap.add_argument("--alert-detail", default="", help="搭配 --send-alert：副標文字（例如工具與專案名）")
-    ap.add_argument("--alert-ttl", type=int, default=30, help="搭配 --send-alert：顯示秒數（預設 30）")
+    ap.add_argument("--alert-ttl", type=int, help="搭配 --send-alert：顯示秒數（預設 30，reset 為 15）")
     ap.add_argument("--preview-claude-hooks", action="store_true",
                     help="預覽 ~/.claude/settings.json 要加入的 hooks 差異（不寫入）")
     ap.add_argument("--install-claude-hooks", action="store_true",
@@ -1705,12 +1882,25 @@ def main():
         cfg["sleep_with_mac"] = args.sleep_with_mac
     if args.port:
         cfg["port"] = args.port
+    # Settings options in one command all apply together; none silently drops another.
+    settings_only = False
     if args.save:
         save_config(cfg)
         print("已存入 {}：{}".format(CONFIG_PATH, json.dumps(
             {k: cfg[k] for k in ("providers", "rotate_seconds", "poll_seconds", "sleep_with_mac", "port")},
             ensure_ascii=False)))
-        return 0
+        settings_only = True
+
+    if args.page_style:
+        cmd_page_style(cfg, args.page_style)
+        settings_only = True
+
+    if args.reset_alert is not None:
+        cfg["reset_alert"] = args.reset_alert
+        save_config(cfg)
+        print("重置提醒：{}（背景程式會在幾秒內套用，方塊韌體需要 2.2.0 以上）".format(
+            "開啟" if args.reset_alert else "關閉"))
+        settings_only = True
 
     changes = {}
     if args.invert is not None:
@@ -1731,10 +1921,14 @@ def main():
         changes["crit_pct"] = args.crit_pct
     if args.idle_off is not None:
         changes["idle_off_sec"] = args.idle_off
+    if args.alert_grace is not None:
+        changes["alert_grace_min"] = args.alert_grace
     if args.style is not None:
         changes["style"] = args.style
     if changes:
         return cmd_display(cfg, changes)
+    if settings_only:
+        return 0
 
     if args.send_alert:
         return cmd_send_alert(cfg, args.send_alert, args.alert_detail, args.alert_ttl)

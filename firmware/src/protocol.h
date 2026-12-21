@@ -9,9 +9,10 @@
 //                  "rows":[{"label":"5h session","pct":37.5,"reset":1765190000,"win":300}]}]}
 //   {"type":"config","invert":true,"rotation":0,"swap_rb":false,
 //    "brightness":80,"bl_active_high":false,"warn_pct":80,"crit_pct":90,
-//    "idle_off_sec":300}                          (any subset of keys)
+//    "alert_grace_min":15,"idle_off_sec":300}     (any subset of keys; grace: SPEC-9)
 //   {"type":"screen","off":true}                  (RAM-only host lock/sleep screen off, SPEC-6)
 //   {"type":"alert","kind":"perm","title":"...","detail":"...","ttl":60}  (SPEC-7)
+//                                                 (kind: perm / ask / done / reset (SPEC-9))
 //   {"type":"alert","clear":true}                 (dismiss active alert, SPEC-7)
 //   {"type":"snap"}                               (screenshot of the current screen)
 //

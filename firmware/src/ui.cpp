@@ -634,9 +634,10 @@ static void drawError(TFT_eSPI& g, const char* msg, const char* hint) {
 
 // ---------------------------------------------------------------------------
 static void drawAlertOverlay(TFT_eSPI& g, const AlertBanner& al, uint32_t nowMs) {
-  uint16_t accent = (al.kind == 3) ? COL_GREEN : (al.kind == 2) ? COL_CYAN : COL_ORANGE;
-  const char* badge = (al.kind == 3) ? "OK" : (al.kind == 2) ? "?" : "!";
-  const char* footPrefix = (al.kind == 3) ? "自動返回" : "請回到終端機確認";
+  const bool calm = (al.kind == 3 || al.kind == 4);  // done / quota reset (SPEC-9)
+  uint16_t accent = calm ? COL_GREEN : (al.kind == 2) ? COL_CYAN : COL_ORANGE;
+  const char* badge = calm ? "OK" : (al.kind == 2) ? "?" : "!";
+  const char* footPrefix = calm ? "自動返回" : "請回到終端機確認";
 
   // Pulsing outer alert frame
   uint32_t ph = nowMs % 900UL;
@@ -774,9 +775,20 @@ static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, i
       char num[12];
       snprintf(num, sizeof(num), "%d%%", displayPct(r.pct));
       text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, num, cx, cy + 5);
+      // Label and time to reset share one centred line in the 112 px column.
       char sl[20];
+      char cd[28];
       shortRowLabel(sl, sizeof(sl), r.label);
-      text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 43);
+      formatShortCountdown(cd, sizeof(cd), r.resetEpoch, now);
+      const int lw = textW(g, F_TINY, sl);
+      const int cw = cd[0] ? 6 + textW(g, F_TINY, cd) : 0;
+      if (cw == 0 || lw + cw > 108) {
+        text(g, F_TINY, C_BASELINE, COL_MUTED, COL_BG, sl, cx, cy + 43);
+      } else {
+        const int x0 = cx - (lw + cw) / 2;
+        text(g, F_TINY, L_BASELINE, COL_MUTED, COL_BG, sl, x0, cy + 43);
+        text(g, F_TINY, L_BASELINE, COL_DIM, COL_BG, cd, x0 + lw + 6, cy + 43);
+      }
     }
   }
 }
@@ -836,7 +848,7 @@ static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConf
     int y = 32 + (i / 2) * (ch + gap);
     g_staleDim = v.stale && !v.error[0];
 
-    uint8_t lv = providerAlertLevel(v, cfg);
+    uint8_t lv = providerAlertLevel(v, cfg, now);
     uint16_t border = (lv >= 2) ? COL_RED : (lv == 1) ? COL_ORANGE : COL_LINE;
     g.fillSmoothRoundRect(x, y, cw, ch, 10, C(COL_CARD), C(COL_BG));
     g.drawRoundRect(x, y, cw, ch, 10, C(border));
@@ -973,12 +985,12 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
 
   if (cfg.style == STYLE_CLOCK) {
     drawClockView(g, st, nowMs, now);
-    drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
+    drawAlertBorder(g, activeViewAlertLevel(st, cfg, now), nowMs);
     return;
   }
   if (cfg.style == STYLE_DASHBOARD || (cfg.style == STYLE_MIX && st.active == 0)) {
     drawDashboardView(g, st, cfg, nowMs, now);
-    drawAlertBorder(g, activeViewAlertLevel(st, cfg), nowMs);
+    drawAlertBorder(g, activeViewAlertLevel(st, cfg, now), nowMs);
     return;
   }
 
@@ -989,18 +1001,19 @@ void uiDraw(TFT_eSPI& g, const AppState& st, const DisplayConfig& cfg, uint32_t 
   g_staleDim = v.stale && !v.error[0];
   drawHeader(g, v.name, now, st.tzOffsetMin);
 
+  const uint8_t style = pageStyle(v, cfg);
   if (v.error[0]) {
     g_staleDim = false;
     drawError(g, v.error, v.hint);
-  } else if (cfg.style == STYLE_DIALS) {
+  } else if (style == STYLE_DIALS) {
     drawDialsContent(g, v, now, st.tzOffsetMin, sampleAgeSec);
-  } else if (cfg.style == STYLE_BIG) {
+  } else if (style == STYLE_BIG) {
     drawBigContent(g, v, now, sampleAgeSec);
   } else {
     drawClassicContent(g, v, now, st.tzOffsetMin, sampleAgeSec);
   }
 
   drawFooter(g, st, cfg, &v, nowMs, now);
-  drawAlertBorder(g, providerAlertLevel(v, cfg), nowMs);
+  drawAlertBorder(g, providerAlertLevel(v, cfg, now), nowMs);
   g_staleDim = false;
 }

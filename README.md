@@ -22,6 +22,14 @@
 python3 mac/ai_usage_bridge.py --style dashboard
 ```
 
+也可以只改一個服務的畫面，其他服務維持原樣（韌體 2.1.0 以上）。可用的畫面是 `classic`、`dials`、`big`，`auto` 代表跟隨 `--style`。`dashboard` 和 `clock` 一次顯示所有服務，不受這個設定影響。
+
+```bash
+python3 mac/ai_usage_bridge.py --page-style antigravity=dials
+```
+
+四圓錶空間較小，額度名稱用縮寫：`G` 是 Gemini，`3P` 是 Claude/GPT，`5h` 是 5 小時。名稱右邊是距離重置的時間。
+
 <details>
 <summary>查看第一代畫面（v1.3.0）</summary>
 
@@ -38,7 +46,9 @@ python3 mac/ai_usage_bridge.py --style dashboard
 
 - **繁體中文介面**：Noto Sans TC 反鋸齒粗體字，純黑背景配高亮度文字，小螢幕上也看得清楚。
 - **自動排版**。詳細頁會依額度數量切換圓環或列表，最多顯示四條額度。
-- **用量警示**。預設達 80% 顯示橘框，達 90% 顯示紅框。剛跨過門檻時，輪播會跳到對應服務並延長停留時間。
+- **用量警示**。預設達 80% 顯示橘框，達 90% 顯示紅框並讓背光忽明忽暗。剛跨過門檻時，輪播會跳到對應服務並延長停留時間。
+  - 離重置只剩 15 分鐘時，該額度的警示降一級：紅框變穩定的橘框，橘框不再顯示，也不會跳頁（韌體 2.2.0 起）。
+  - 用到 80% 以上的額度重置後，方塊會跳出綠色「已重置」彈窗 15 秒。Mac 每 3 分鐘讀一次用量，所以最多晚約 3 分鐘。
 - **一眼看懂進度**：
   - 進度條依用量變色（綠 → 黃 → 橘 → 紅）。
   - 白色刻度代表這個週期的時間已經過了多少，彩色條超過白線，就是用得比時間走得快。
@@ -223,7 +233,11 @@ python3 mac/ai_usage_bridge.py --rotate-seconds 15 --save           # 每頁停�
 python3 mac/ai_usage_bridge.py --poll-seconds 300 --save            # 多久讀一次用量（最少 60 秒）
 python3 mac/ai_usage_bridge.py --style mix                          # 輪播總覽與各服務詳情
 python3 mac/ai_usage_bridge.py --style classic                      # 回到預設詳細頁
+python3 mac/ai_usage_bridge.py --page-style antigravity=dials       # 只有 Antigravity 用圓錶（auto 取消）
 python3 mac/ai_usage_bridge.py --warn-pct 80 --crit-pct 90         # 橘框與紅框門檻
+python3 mac/ai_usage_bridge.py --alert-grace 15                     # 離重置 15 分鐘內警示降一級（off 不降級）
+python3 mac/ai_usage_bridge.py --reset-alert off                    # 不要額度重置彈窗（on 開啟）
+python3 mac/ai_usage_bridge.py --send-alert reset                   # 測試重置彈窗
 python3 mac/ai_usage_bridge.py --sleep-with-mac on --save          # 跟隨 Mac 鎖定或關屏
 python3 mac/ai_usage_bridge.py --idle-off 300                       # 斷訊 300 秒後關背光
 python3 mac/ai_usage_bridge.py --night 23:00-07:00                  # 每天 23:00 關螢幕、07:00 開啟

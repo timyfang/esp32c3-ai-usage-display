@@ -33,12 +33,21 @@ static float clampPct(float v) {
   return v;
 }
 
+// STYLE_COUNT when the name is unknown.
+static uint8_t styleFromName(const char* s) {
+  uint8_t v = 0;
+  while (v < STYLE_COUNT && strcmp(s, styleName(v)) != 0) v++;
+  return v;
+}
+
 static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg, uint32_t nowMs) {
   const bool hadPrev = st.hasData;
   JsonArray arr = doc["providers"].as<JsonArray>();
   uint8_t n = 0;
   int8_t jumpTarget = -1;
   uint8_t jumpSeverity = 0;
+  uint32_t frameNow = doc["now"] | 0UL;
+  if (frameNow == 0) frameNow = stateNowEpoch(st, nowMs);
 
   for (JsonObject p : arr) {
     if (n >= MAX_PROVIDERS) break;
@@ -52,6 +61,11 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
     // A ping updates the clock, never the timestamp of a usage sample.
     v.updatedEpoch = p["updated"] | (doc["now"] | 0UL);
     v.stale = p["stale"] | false;
+    // Only single-provider layouts make sense for one page.
+    v.style = styleFromName(p["style"] | "");
+    if (v.style != STYLE_CLASSIC && v.style != STYLE_DIALS && v.style != STYLE_BIG) {
+      v.style = STYLE_COUNT;
+    }
 
     uint8_t r = 0;
     for (JsonObject row : p["rows"].as<JsonArray>()) {
@@ -75,7 +89,8 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
     v.rowCount = r;
 
     // SPEC-5 (C1): detect newly crossed warn/crit threshold to auto-jump once.
-    uint8_t curMax = providerMaxPct(v);
+    // SPEC-9: rows that reset within the grace window never cause a jump.
+    uint8_t curMax = jumpMaxPct(v, frameNow, cfg);
     // Never treat a missing reading as a drop to 0%. A new provider must
     // establish a baseline before it can generate a threshold crossing.
     if (!sameProvider) st.prevMaxPct[n] = UINT8_MAX;
@@ -177,6 +192,13 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
       cfg.critPct = (uint8_t)v;
     }
   }
+  if (doc["alert_grace_min"].is<int>()) {
+    int v = doc["alert_grace_min"];
+    if (v >= 0 && v <= 120) {
+      changed |= ((uint8_t)v != cfg.alertGraceMin);
+      cfg.alertGraceMin = (uint8_t)v;
+    }
+  }
   if (doc["idle_off_sec"].is<int>()) {
     int v = doc["idle_off_sec"];
     if (v < 0) v = 0;
@@ -185,14 +207,7 @@ static bool parseConfig(JsonDocument& doc, DisplayConfig& cfg) {
     cfg.idleOffSec = (uint16_t)v;
   }
   if (doc["style"].is<const char*>()) {
-    const char* s = doc["style"] | "";
-    uint8_t v = STYLE_COUNT;
-    if (strcmp(s, "classic") == 0)        v = STYLE_CLASSIC;
-    else if (strcmp(s, "dashboard") == 0) v = STYLE_DASHBOARD;
-    else if (strcmp(s, "dials") == 0)     v = STYLE_DIALS;
-    else if (strcmp(s, "big") == 0)       v = STYLE_BIG;
-    else if (strcmp(s, "clock") == 0)     v = STYLE_CLOCK;
-    else if (strcmp(s, "mix") == 0)       v = STYLE_MIX;
+    uint8_t v = styleFromName(doc["style"] | "");
     if (v < STYLE_COUNT) {
       changed |= (v != cfg.style);
       cfg.style = v;
@@ -225,11 +240,19 @@ static void parseAlert(JsonDocument& doc, AppState& st, uint32_t nowMs) {
     return;
   }
   const char* kind = doc["kind"] | "perm";
-  if (strcmp(kind, "done") == 0) st.alert.kind = 3;
-  else if (strcmp(kind, "ask") == 0) st.alert.kind = 2;
-  else st.alert.kind = 1;
+  uint8_t k = 1;
+  if (strcmp(kind, "done") == 0) k = 3;
+  else if (strcmp(kind, "ask") == 0) k = 2;
+  else if (strcmp(kind, "reset") == 0) k = 4;
+  // SPEC-9: a reset notice never covers a Claude prompt that still needs an answer.
+  if (k == 4 && st.alert.active && (st.alert.kind == 1 || st.alert.kind == 2) &&
+      (int32_t)(nowMs - st.alert.expiresAtMs) < 0) {
+    return;
+  }
+  st.alert.kind = k;
 
-  copyStr(st.alert.title, sizeof(st.alert.title), doc["title"] | "Claude 需要許可");
+  copyStr(st.alert.title, sizeof(st.alert.title),
+          doc["title"] | (k == 4 ? "額度已重置" : "Claude 需要許可"));
   copyStr(st.alert.detail, sizeof(st.alert.detail), doc["detail"] | "");
   int ttl = doc["ttl"] | 60;
   if (ttl < 3) ttl = 3;

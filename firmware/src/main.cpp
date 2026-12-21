@@ -125,6 +125,8 @@ static void loadConfig() {
   if (cfg.warnPct > 99) cfg.warnPct = 80;
   cfg.critPct = prefs.getUChar("cpct", 90);
   if (cfg.critPct > 100) cfg.critPct = 90;
+  cfg.alertGraceMin = prefs.getUChar("grace", 15);
+  if (cfg.alertGraceMin > 120) cfg.alertGraceMin = 15;
   cfg.idleOffSec = prefs.getUShort("idle", 300);
   if (cfg.idleOffSec > 3600) cfg.idleOffSec = 300;
   cfg.style = prefs.getUChar("sty", STYLE_CLASSIC);
@@ -143,6 +145,7 @@ static void saveConfig() {
   prefs.putUShort("nen", cfg.nightEnd);
   prefs.putUChar("wpct", cfg.warnPct);
   prefs.putUChar("cpct", cfg.critPct);
+  prefs.putUChar("grace", cfg.alertGraceMin);
   prefs.putUShort("idle", cfg.idleOffSec);
   prefs.putUChar("sty", cfg.style);
   prefs.end();
@@ -171,12 +174,13 @@ static void applyDisplayConfig() {
 static void printConfigJson() {
   Serial.printf("{\"invert\":%s,\"rotation\":%u,\"swap_rb\":%s,\"brightness\":%u,"
                 "\"bl_active_high\":%s,\"night_start\":%u,\"night_end\":%u,"
-                "\"warn_pct\":%u,\"crit_pct\":%u,\"idle_off_sec\":%u,\"style\":\"%s\"}",
+                "\"warn_pct\":%u,\"crit_pct\":%u,\"alert_grace_min\":%u,\"idle_off_sec\":%u,"
+                "\"style\":\"%s\"}",
                 cfg.invert ? "true" : "false", (unsigned)cfg.rotation,
                 cfg.swapRB ? "true" : "false", (unsigned)cfg.brightness,
                 cfg.blActiveHigh ? "true" : "false", (unsigned)cfg.nightStart,
                 (unsigned)cfg.nightEnd, (unsigned)cfg.warnPct, (unsigned)cfg.critPct,
-                (unsigned)cfg.idleOffSec, styleName(cfg.style));
+                (unsigned)cfg.alertGraceMin, (unsigned)cfg.idleOffSec, styleName(cfg.style));
 }
 
 static void replyHello() {
@@ -319,8 +323,8 @@ static uint64_t computeRenderSig(uint32_t nowMs) {
   return sig;
 }
 
-static uint8_t currentAlertLevel() {
-  return activeViewAlertLevel(st, cfg);
+static uint8_t currentAlertLevel(uint32_t nowMs) {
+  return activeViewAlertLevel(st, cfg, stateNowEpoch(st, nowMs));
 }
 
 static bool computeScreenOff(uint32_t nowMs) {
@@ -434,7 +438,7 @@ void loop() {
   }
 
   // SPEC-5 (C1): gentle backlight breathing on critical (>= critPct) while screen is on.
-  const uint8_t alertLvl = screenOff ? 0 : currentAlertLevel();
+  const uint8_t alertLvl = screenOff ? 0 : currentAlertLevel(nowMs);
   if (!screenOff) {
     if (alertLvl >= 2 && cfg.brightness > 0) {
       // Triangle wave over 2000ms: 0..1000 rising, 1000..2000 falling

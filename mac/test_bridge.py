@@ -481,8 +481,182 @@ class TestSpec8V2StylesAndFourRows(unittest.TestCase):
         self.assertEqual(len(entry["rows"]), 4)
         self.assertEqual(entry["rows"][3]["label"], "Claude/GPT 每週")
 
+    def test_page_style_changes_only_the_chosen_provider(self):
+        demo = bridge.demo_providers()
+        pages = bridge.with_page_styles(demo, {"antigravity": "dials", "claude": "clock",
+                                               "nope": "dials"})
+        self.assertEqual({p["name"]: p.get("style") for p in pages},
+                         {"Claude": None, "ChatGPT": None, "Antigravity": "dials",
+                          "Copilot": None})
+        self.assertFalse(any("style" in p for p in demo))
+        # A new choice must change the signature, or the cube never hears about it.
+        self.assertNotEqual(bridge.frame_signature(demo, 10), bridge.frame_signature(pages, 10))
+
+    def test_page_style_argument(self):
+        self.assertEqual(bridge.page_style("Antigravity=dials"), ("antigravity", "dials"))
+        self.assertEqual(bridge.page_style("claude=auto"), ("claude", "auto"))
+        for bad in ("antigravity", "antigravity=clock", "foo=dials", "=dials"):
+            with self.assertRaises(bridge.argparse.ArgumentTypeError):
+                bridge.page_style(bad)
+
+    def test_page_style_is_saved_and_removed(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "CONFIG_PATH", os.path.join(tmp, "config.json")), \
+                mock.patch("builtins.print"):
+            cfg = bridge.load_config()
+            bridge.cmd_page_style(cfg, [("antigravity", "dials")])
+            self.assertEqual(bridge.load_config()["page_styles"], {"antigravity": "dials"})
+            bridge.cmd_page_style(cfg, [("antigravity", "auto")])
+            self.assertEqual(bridge.load_config()["page_styles"], {})
+
+    def _run_main(self, tmp, *argv):
+        with mock.patch.object(bridge, "CONFIG_PATH", os.path.join(tmp, "config.json")), \
+                mock.patch.object(bridge, "connect", return_value=(None, "no-port")) as conn, \
+                mock.patch.object(bridge, "cmd_run") as run, \
+                mock.patch.object(sys, "argv", ["ai_usage_bridge.py"] + list(argv)), \
+                mock.patch("builtins.print"):
+            rc = bridge.main()
+            return rc, bridge.load_config(), conn, run
+
+    def test_style_and_page_style_in_one_command_both_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, cfg, conn, run = self._run_main(tmp, "--style", "mix", "--page-style", "antigravity=dials")
+            self.assertEqual(rc, 0)
+            self.assertEqual(cfg["display"].get("style"), "mix")
+            self.assertEqual(cfg["page_styles"], {"antigravity": "dials"})
+            conn.assert_called_once()  # display change still pushed to the cube
+            run.assert_not_called()
+
+    def test_save_with_display_option_applies_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, cfg, _, run = self._run_main(tmp, "--rotate-seconds", "12", "--save", "--style", "dashboard")
+            self.assertEqual(rc, 0)
+            self.assertEqual(cfg["rotate_seconds"], 12)
+            self.assertEqual(cfg["display"].get("style"), "dashboard")
+            run.assert_not_called()
+
+    def test_settings_only_commands_do_not_start_the_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for argv in (("--page-style", "copilot=big"), ("--providers", "claude", "--save")):
+                rc, _, conn, run = self._run_main(tmp, *argv)
+                self.assertEqual(rc, 0)
+                conn.assert_not_called()
+                run.assert_not_called()
+
     def test_all_six_styles_registered(self):
         self.assertEqual(set(bridge.UI_STYLES), {"classic", "dashboard", "dials", "big", "clock", "mix"})
+
+
+class TestSpec9ResetAlert(unittest.TestCase):
+    T = 1_800_000_000
+
+    def entry(self, *rows, **extra):
+        e = {"name": "Claude", "error": "", "stale": False,
+             "rows": [{"label": l, "pct": p, "reset": r} for l, p, r in rows]}
+        e.update(extra)
+        return e
+
+    def watch(self, before, after, threshold=80):
+        w = bridge.ResetWatcher()
+        self.assertEqual(w.update("claude", before, threshold), [])  # first reading: no baseline
+        return w.update("claude", after, threshold)
+
+    def test_new_window_after_high_usage_is_reported(self):
+        T = self.T
+        self.assertEqual(self.watch(self.entry(("5 小時額度", 92, T + 600)),
+                                    self.entry(("5 小時額度", 3, T + 600 + 5 * 3600))),
+                         [("5 小時額度", 92.0)])
+
+    def test_below_threshold_or_same_window_is_not_reported(self):
+        T = self.T
+        self.assertEqual(self.watch(self.entry(("每週額度", 70, T)),
+                                    self.entry(("每週額度", 0, T + 7 * 86400))), [])
+        self.assertEqual(self.watch(self.entry(("每週額度", 92, T)),
+                                    self.entry(("每週額度", 90, T))), [])
+        # Reset time only drifted a few minutes: same window, even if usage fell.
+        self.assertEqual(self.watch(self.entry(("每週額度", 92, T)),
+                                    self.entry(("每週額度", 40, T + 600))), [])
+        self.assertEqual(self.watch(self.entry(("每週額度", 85, T)),
+                                    self.entry(("每週額度", 30, T)), threshold=90), [])
+
+    def test_unknown_reset_time_needs_a_large_drop(self):
+        self.assertEqual(self.watch(self.entry(("G 5 小時", 92, 0)), self.entry(("G 5 小時", 10, 0))),
+                         [("G 5 小時", 92.0)])
+        self.assertEqual(self.watch(self.entry(("G 5 小時", 92, 0)), self.entry(("G 5 小時", 60, 0))), [])
+
+    def test_stale_and_errors_keep_the_baseline(self):
+        T = self.T
+        w = bridge.ResetWatcher()
+        w.update("claude", self.entry(("5 小時額度", 92, T)), 80)
+        self.assertEqual(w.update("claude", self.entry(("5 小時額度", 3, T + 18000), stale=True), 80), [])
+        self.assertEqual(w.update("claude", self.entry(error="登入過期"), 80), [])
+        self.assertEqual(w.update("claude", self.entry(("5 小時額度", 3, T + 18000)), 80),
+                         [("5 小時額度", 92.0)])
+
+    def test_threshold_follows_warn_pct(self):
+        self.assertEqual(bridge.reset_threshold({"display": {"warn_pct": 70}}), 70)
+        self.assertEqual(bridge.reset_threshold({"display": {"warn_pct": 0}}), 80)
+        self.assertEqual(bridge.reset_threshold({"display": {}}), 80)
+
+    def test_popup_text(self):
+        one = bridge.build_reset_alert([("Claude", "5 小時額度", 92.4)])
+        self.assertEqual(one, {"type": "alert", "kind": "reset", "title": "Claude 已重置",
+                               "detail": "5 小時額度 · 重置前 92%", "ttl": 15})
+        same = bridge.build_reset_alert([("Antigravity", "Gemini 5 小時", 92), ("Antigravity", "Claude/GPT 5 小時", 85)])
+        self.assertEqual(same["title"], "Antigravity 已重置")
+        self.assertEqual(same["detail"], "重置前 Gemini 5 小時 92% / Claude/GPT 5 小時 85%")
+        many = bridge.build_reset_alert([("Claude", "5 小時額度", 92), ("ChatGPT", "每週額度", 88),
+                                         ("Antigravity", "Claude/GPT 5 小時", 85)])
+        self.assertEqual(many["title"], "額度已重置")
+        self.assertEqual(many["detail"], "重置前 Claude 5 小時額度 92% 等")
+        # The last item needs no room for " 等": two short items both fit.
+        two = bridge.build_reset_alert([("Claude", "5 小時額度", 92), ("ChatGPT", "每週", 88)])
+        self.assertEqual(two["detail"], "重置前 Claude 5 小時額度 92% / ChatGPT 每週 88%")
+        three = bridge.build_reset_alert([("Claude", "每週", 92), ("ChatGPT", "每週", 88),
+                                          ("Copilot", "Chat 對話", 81)])
+        self.assertEqual(three["detail"], "重置前 Claude 每週 92% / ChatGPT 每週 88% 等")
+        for frame in (one, same, many, two, three):
+            self.assertLessEqual(len(frame["detail"].encode("utf-8")), 63)
+            self.assertLessEqual(len(frame["title"].encode("utf-8")), 47)
+
+    def test_send_only_when_on_and_firmware_supports_it(self):
+        ev = [("Claude", "5 小時額度", 92)]
+        self.assertIsNotNone(bridge.reset_alert_to_send({"reset_alert": True}, (2, 2, 0), ev))
+        self.assertIsNone(bridge.reset_alert_to_send({"reset_alert": False}, (2, 2, 0), ev))
+        self.assertIsNone(bridge.reset_alert_to_send({}, bridge.fw_version("2.1.0"), ev))
+        self.assertIsNone(bridge.reset_alert_to_send({}, (2, 2, 0), []))
+        self.assertEqual(bridge.fw_version("2.10.1"), (2, 10, 1))
+        self.assertEqual(bridge.fw_version(None), (0,))
+
+    def test_popup_glyphs_are_in_the_firmware_font(self):
+        # make_fonts.py bundles characters from the bridge display block and ui.cpp only.
+        import re
+        root = os.path.dirname(HERE)
+        with open(os.path.join(root, "firmware", "src", "ui.cpp"), encoding="utf-8") as f:
+            have = set(f.read())
+        with open(os.path.join(HERE, "ai_usage_bridge.py"), encoding="utf-8") as f:
+            block = re.search(r"display strings \(zh-TW\) begin.*?display strings \(zh-TW\) end",
+                              f.read(), re.S).group(0)
+        have |= set(block)
+        frame = bridge.build_reset_alert([("Claude", "5 小時額度", 92), ("ChatGPT", "每週額度", 88)])
+        missing = {c for c in frame["title"] + frame["detail"] if ord(c) > 0x7E and c not in have}
+        self.assertEqual(missing, set())
+
+    def test_new_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            TestSpec8V2StylesAndFourRows._run_main(self, tmp, "--alert-grace", "30")
+            rc, cfg, conn, run = TestSpec8V2StylesAndFourRows._run_main(self, tmp, "--reset-alert", "off")
+            self.assertEqual(rc, 0)
+            self.assertEqual(cfg["display"]["alert_grace_min"], 30)
+            self.assertFalse(cfg["reset_alert"])
+            conn.assert_not_called()
+            run.assert_not_called()
+            rc, cfg, _, _ = TestSpec8V2StylesAndFourRows._run_main(self, tmp, "--alert-grace", "off")
+            self.assertEqual(cfg["display"]["alert_grace_min"], 0)
+        self.assertEqual(bridge.grace_minutes("15"), 15)
+        for bad in ("0x", "121", "-1"):
+            with self.assertRaises(Exception):
+                bridge.grace_minutes(bad)
 
 
 if __name__ == "__main__":

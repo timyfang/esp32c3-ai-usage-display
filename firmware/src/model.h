@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.2.0"
 #define BOARD_ID   "sd2-c3"
 
 static const uint8_t MAX_PROVIDERS = 6;
@@ -31,6 +31,7 @@ struct ProviderView {
   char hint[96];        // UTF-8; actionable fix hint shown on the error screen (SPEC-3)
   uint32_t updatedEpoch;  // when CodexBar last fetched this data (UTC), 0 = unknown
   bool stale;           // true when showing last-known data during transient failure (SPEC-2)
+  uint8_t style;        // UiStyle for this page only, STYLE_COUNT = follow cfg.style (SPEC-8.4)
   uint8_t rowCount;
   UsageRow rows[MAX_ROWS];
 };
@@ -69,6 +70,8 @@ struct DisplayConfig {
   // Alert thresholds in % (0 = disabled) (SPEC-5 / C1).
   uint8_t warnPct = 80;
   uint8_t critPct = 90;
+  // Minutes before a reset in which a row's alert drops one level (0 = off) (SPEC-9).
+  uint8_t alertGraceMin = 15;
   // Auto screen-off after Mac silence in seconds (0 = disabled) (SPEC-6 / E1).
   uint16_t idleOffSec = 300;
   // UI presentation style (SPEC-8).
@@ -77,7 +80,7 @@ struct DisplayConfig {
 
 struct AlertBanner {
   bool active = false;
-  uint8_t kind = 0;        // 1 = perm (orange), 2 = ask (cyan), 3 = done (green)
+  uint8_t kind = 0;        // 1 = perm (orange), 2 = ask (cyan), 3 = done (green), 4 = reset (green)
   char title[48] = {0};    // UTF-8 title, e.g. "Claude 需要許可"
   char detail[64] = {0};   // tool / project name
   uint32_t expiresAtMs = 0;
@@ -108,18 +111,6 @@ struct AppState {
   AlertBanner alert;
 };
 
-// Highest usage % among valid rows of a provider (0 if error or stale).
-inline uint8_t providerMaxPct(const ProviderView& v) {
-  if (v.error[0] || v.stale) return 0;
-  float mx = 0.0f;
-  for (uint8_t i = 0; i < v.rowCount; i++) {
-    if (v.rows[i].pct > mx) mx = v.rows[i].pct;
-  }
-  if (mx < 0.0f) return 0;
-  if (mx > 100.0f) return 100;
-  return (uint8_t)mx;  // 89.6% has not crossed a 90% threshold
-}
-
 // Virtual page count for the active UI style (SPEC-8).
 inline uint8_t virtualPageCount(const AppState& st, const DisplayConfig& cfg) {
   if (!st.hasData || st.providerCount == 0) return 0;
@@ -128,30 +119,72 @@ inline uint8_t virtualPageCount(const AppState& st, const DisplayConfig& cfg) {
   return st.providerCount;
 }
 
-// 0 = normal, 1 = warning (>= warnPct), 2 = critical (>= critPct).
-inline uint8_t providerAlertLevel(const ProviderView& v, const DisplayConfig& cfg) {
-  uint8_t mx = providerMaxPct(v);
-  if (cfg.critPct > 0 && mx >= cfg.critPct) return 2;
-  if (cfg.warnPct > 0 && mx >= cfg.warnPct) return 1;
+// Layout of one provider's page: its own choice first, then the global style.
+inline uint8_t pageStyle(const ProviderView& v, const DisplayConfig& cfg) {
+  return v.style < STYLE_COUNT ? v.style : cfg.style;
+}
+
+// 0 = normal, 1 = warning (>= warnPct), 2 = critical (>= critPct), by usage alone.
+inline uint8_t pctAlertLevel(float pct, const DisplayConfig& cfg) {
+  uint8_t p = pct > 100.0f ? 100 : pct > 0.0f ? (uint8_t)pct : 0;  // 89.6% is not 90%
+  if (cfg.critPct > 0 && p >= cfg.critPct) return 2;
+  if (cfg.warnPct > 0 && p >= cfg.warnPct) return 1;
   return 0;
 }
 
+// SPEC-9: the row resets within the grace window, or its reset time has already
+// passed and fresh data has not arrived yet. Unknown reset times never count.
+inline bool rowNearReset(const UsageRow& r, uint32_t now, const DisplayConfig& cfg) {
+  if (cfg.alertGraceMin == 0 || r.resetEpoch == 0 || now == 0) return false;
+  return r.resetEpoch <= now + (uint32_t)cfg.alertGraceMin * 60U;
+}
+
+// Highest usage % that may trigger the auto-jump (SPEC-5): valid rows only, and
+// rows about to reset are left out (SPEC-9).
+inline uint8_t jumpMaxPct(const ProviderView& v, uint32_t now, const DisplayConfig& cfg) {
+  if (v.error[0] || v.stale) return 0;
+  float mx = 0.0f;
+  for (uint8_t i = 0; i < v.rowCount; i++) {
+    if (!rowNearReset(v.rows[i], now, cfg) && v.rows[i].pct > mx) mx = v.rows[i].pct;
+  }
+  if (mx > 100.0f) return 100;
+  return (uint8_t)mx;  // 89.6% has not crossed a 90% threshold
+}
+
+// A row about to reset drops one level: critical -> warning, warning -> none.
+inline uint8_t rowAlertLevel(const UsageRow& r, uint32_t now, const DisplayConfig& cfg) {
+  uint8_t lv = pctAlertLevel(r.pct, cfg);
+  if (lv > 0 && rowNearReset(r, now, cfg)) lv--;
+  return lv;
+}
+
+// Highest row level of a provider (0 if error or stale).
+inline uint8_t providerAlertLevel(const ProviderView& v, const DisplayConfig& cfg, uint32_t now) {
+  if (v.error[0] || v.stale) return 0;
+  uint8_t best = 0;
+  for (uint8_t i = 0; i < v.rowCount; i++) {
+    uint8_t lv = rowAlertLevel(v.rows[i], now, cfg);
+    if (lv > best) best = lv;
+  }
+  return best;
+}
+
 // Effective alert level for the currently displayed page/view.
-inline uint8_t activeViewAlertLevel(const AppState& st, const DisplayConfig& cfg) {
+inline uint8_t activeViewAlertLevel(const AppState& st, const DisplayConfig& cfg, uint32_t now) {
   if (!st.hasData || st.providerCount == 0) return 0;
   const bool isOverview = (cfg.style == STYLE_DASHBOARD || cfg.style == STYLE_CLOCK ||
                            (cfg.style == STYLE_MIX && st.active == 0));
   if (isOverview) {
     uint8_t best = 0;
     for (uint8_t i = 0; i < st.providerCount; i++) {
-      uint8_t lv = providerAlertLevel(st.providers[i], cfg);
+      uint8_t lv = providerAlertLevel(st.providers[i], cfg, now);
       if (lv > best) best = lv;
     }
     return best;
   }
   uint8_t idx = (cfg.style == STYLE_MIX && st.active > 0) ? (uint8_t)(st.active - 1) : st.active;
   if (idx >= st.providerCount) idx = 0;
-  return providerAlertLevel(st.providers[idx], cfg);
+  return providerAlertLevel(st.providers[idx], cfg, now);
 }
 
 // Current UTC epoch derived from the last host sync, or 0 if never synced.

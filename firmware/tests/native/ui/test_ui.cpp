@@ -8,7 +8,8 @@ static TFT_eSPI display;
 static int failures = 0, frames = 0;
 
 static void check(const char* name, UiStyle style, const std::string& providers,
-                  std::initializer_list<const char*> required, int page = 0, int pingSec = 0) {
+                  std::initializer_list<const char*> required, int page = 0, int pingSec = 0,
+                  const std::string& extra = "") {
   AppState state{};
   DisplayConfig cfg;
   cfg.style = style;
@@ -24,6 +25,7 @@ static void check(const char* name, UiStyle style, const std::string& providers,
   state.active = page;
   for (int t = 30; t <= pingSec; t += 30)
     send(R"({"type":"ping","now":)" + std::to_string(1800000000 + t) + "}", t);
+  if (!extra.empty()) send(extra, pingSec);
 
   std::memset(display.ink, 0, sizeof(display.ink));
   display.text.clear();
@@ -54,6 +56,19 @@ int main() {
     {"label":"Gemini 5 小時","pct":11},{"label":"Gemini 每週","pct":20},
     {"label":"Claude/GPT 5 小時","pct":9},{"label":"Claude/GPT 每週","pct":5}]})",
     {"G5h","G週","3P5h","3P週"});
+  // SPEC-8.4: one page can differ from the global style; widest label + countdown fits.
+  const std::string four = R"({"name":"Antigravity","style":"dials","rows":[
+    {"label":"Gemini 5 小時","pct":100,"reset":1800017940,"win":300},
+    {"label":"Gemini 每週","pct":23,"reset":1800601140,"win":10080},
+    {"label":"Claude/GPT 5 小時","pct":100,"reset":1800017940,"win":300},
+    {"label":"Claude/GPT 每週","pct":5,"reset":1800601140,"win":10080}]})";
+  check("page style/dials", STYLE_CLASSIC, four,
+    {"G5h|4時59分", "G週|6天22時", "3P5h|4時59分", "3P週|6天22時"});
+  check("page style/others keep list", STYLE_CLASSIC, pair + "," + four, {"每週額度"});
+  check("page style/mix", STYLE_MIX, pair + "," + four, {"3P5h|4時59分"}, 2);
+  check("page style/ignored overview name", STYLE_CLASSIC,
+    R"({"name":"Claude","style":"clock","rows":[{"label":"每週額度","pct":46},
+    {"label":"5 小時額度","pct":22}]})", {"每週額度"});
   check("big", STYLE_BIG, pair, {"46", "約2天5時用完"});
   check("clock", STYLE_CLOCK, pair, {"Claude", "46%", "週"});
   check("mix/overview", STYLE_MIX, pair, {"總覽", "Claude", "46"});
@@ -80,6 +95,10 @@ int main() {
     {"label":"Gemini 5 小時","pct":30},{"label":"Gemini 每週","pct":50},
     {"label":"Claude/GPT 5 小時","pct":91},{"label":"Claude/GPT 每週","pct":100}]})",
     {"Gemini5小時","Gemini每週","Claude/GPT5小時","Claude/GPT每週","100"});
+  // SPEC-9: quota reset notice uses the calm (done) look, with title and detail.
+  check("reset alert", STYLE_MIX, pair, {"OK", "Claude已重置", "5小時額度·重置前92%", "自動返回·15s"},
+    0, 0, R"({"type":"alert","kind":"reset","title":"Claude 已重置",
+    "detail":"5 小時額度 · 重置前 92%","ttl":15})");
   std::cout << frames << " UI frames, " << failures << " failures\n";
   return failures ? 1 : 0;
 }
