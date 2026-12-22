@@ -1,10 +1,14 @@
 """Unit tests for SD2 AI Usage Mac bridge (standard library only)."""
 
+import contextlib
+import io
 import os
+import socket
 import struct
 import sys
 import tempfile
 import termios
+import threading
 import unittest
 from unittest import mock
 
@@ -657,6 +661,128 @@ class TestSpec9ResetAlert(unittest.TestCase):
         for bad in ("0x", "121", "-1"):
             with self.assertRaises(Exception):
                 bridge.grace_minutes(bad)
+
+
+class FakeSnapDevice:
+    """A cube on a socket pair: loses `losses[i]` bytes in the middle of image i."""
+
+    IMAGE = b"".join(bytes([y % 200 + 40]) * 480 for y in range(240))  # each row has its own value
+
+    def __init__(self, losses):
+        self.losses = list(losses)
+        self.snaps = 0
+        self.device_end, self.mac_end = socket.socketpair()
+        self.mac_end.setblocking(False)
+        self.cube = bridge.Cube("/mock")
+        self.cube.fd = self.mac_end.fileno()
+        self.cube.buf = b""
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        buf = b""
+        try:
+            while True:
+                chunk = self.device_end.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if b'"snap"' in line:
+                        lost = self.losses[min(self.snaps, len(self.losses) - 1)]
+                        self.snaps += 1
+                        self.device_end.sendall(b'{"type":"snap","w":240,"h":240,"format":"rgb565be","bytes":115200}\n'
+                                    + self.IMAGE[:48000] + self.IMAGE[48000 + lost:]
+                                    + b'\n{"type":"snap_end"}\n')
+                    elif b'"hello"' in line:
+                        self.device_end.sendall(b'{"type":"hello","fw":"2.2.0","pad":"' + b"x" * 380 + b'"}\n')
+        except OSError:
+            pass  # closed by the test
+
+    def close(self):
+        self.mac_end.close()
+        self.thread.join(2)
+        self.device_end.close()
+
+
+class TestSpec11Screenshots(unittest.TestCase):
+    def device(self, *losses):
+        dev = FakeSnapDevice(losses)
+        self.addCleanup(dev.close)
+        return dev
+
+    def test_any_lost_bytes_are_detected(self):
+        for lost in (0, 1, 20, 64, 256, 400, 480, 4000):
+            with self.subTest(lost=lost):
+                dev = self.device(lost)
+                if lost == 0:
+                    self.assertEqual(bridge._grab_screen_once(dev.cube, 5), (240, 240, dev.IMAGE))
+                else:
+                    with self.assertRaises(bridge.DamagedSnap):
+                        bridge._grab_screen_once(dev.cube, 5)
+
+    def _screenshot(self, dev, path):
+        out = io.StringIO()
+        with mock.patch.object(bridge, "connect", return_value=(dev.cube, {"config": {}})), \
+             mock.patch.object(dev.cube, "close"), contextlib.redirect_stdout(out):
+            rc = bridge.cmd_screenshot({"port": "auto"}, path, False, False, 1)
+        return rc, out.getvalue()
+
+    def test_second_good_image_is_saved(self):
+        dev = self.device(20, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            got, want = os.path.join(tmp, "got.png"), os.path.join(tmp, "want.png")
+            rc, out = self._screenshot(dev, got)
+            bridge.write_png(want, 240, 240, dev.IMAGE, scale=1)
+            self.assertEqual((rc, dev.snaps), (0, 2))
+            self.assertIn("重拍第 2 次", out)
+            with open(got, "rb") as a, open(want, "rb") as b:
+                self.assertEqual(a.read(), b.read())
+
+    def test_three_bad_images_save_nothing(self):
+        dev = self.device(20)
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = self._screenshot(dev, os.path.join(tmp, "bad.png"))
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(dev.snaps, 3)
+            self.assertEqual(os.listdir(tmp), [])
+            self.assertIn("截圖失敗", out)
+
+
+class TestSpec12FindPort(unittest.TestCase):
+    def run_find(self, esp, others=()):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(bridge, "espressif_usb_ports", return_value=list(esp)), \
+             mock.patch.object(bridge, "candidate_ports", return_value=list(others)), \
+             mock.patch.object(bridge, "load_config") as cfg, \
+             mock.patch.object(sys, "argv", ["bridge", "--find-port"]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = bridge.main()
+        cfg.assert_not_called()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_exactly_one_cube_prints_only_the_path(self):
+        self.assertEqual(self.run_find(["/dev/cu.usbmodem1"], ["/dev/cu.usbmodem0", "/dev/cu.usbmodem1"]),
+                         (0, "/dev/cu.usbmodem1\n", ""))
+
+    def test_none_several_or_foreign_devices_fail_without_a_path(self):
+        for esp, others, expected in (
+            ([], [], "找不到方塊"),
+            ([], ["/dev/cu.usbmodem9"], "/dev/cu.usbmodem9"),
+            (["/dev/cu.usbmodem1", "/dev/cu.usbmodem2"], [], "找到 2 個 ESP32 裝置"),
+        ):
+            with self.subTest(esp=esp, others=others):
+                rc, out, err = self.run_find(esp, others)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(out, "")  # nothing a $(...) could pass on to esptool
+                self.assertIn(expected, err)
+
+    def test_documents_do_not_take_the_first_port(self):
+        root = os.path.dirname(HERE)
+        for name in ("CLAUDE.md", "README.md", "燒錄說明.md", os.path.join("firmware", "flash.sh")):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                self.assertNotIn("ls /dev/cu.usbmodem* | head", f.read(), name)
 
 
 if __name__ == "__main__":

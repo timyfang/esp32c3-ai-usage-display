@@ -16,6 +16,9 @@ struct TFT_eSPI {
   std::unordered_map<int, Glyph> font;
   int datum = L_BASELINE;
   bool ink[240][240]{};
+  bool bar[240][240]{};           // progress bars and their time ticks
+  struct { int x, y, w, h; } card[8]{};
+  int cards = 0;
   int clipped = 0, overlap = 0, missing = 0;
   std::string text;
 
@@ -53,9 +56,16 @@ struct TFT_eSPI {
     return w;
   }
   void setTextDatum(int d) { datum = d; }
+  int cardAt(int x, int y) const {
+    for (int k = 0; k < cards; ++k)
+      if (x >= card[k].x && x < card[k].x + card[k].w && y >= card[k].y && y < card[k].y + card[k].h)
+        return k;
+    return -1;
+  }
   void drawString(const char* s, int x, int y) {
     int width = textWidth(s);
     x -= datum == C_BASELINE ? width / 2 : datum == R_BASELINE ? width : 0;
+    const int in = cardAt(x, y);  // text that starts inside an overview card must stay inside its border
     while (*s) {
       const char* start = s;
       int c = decode(s);
@@ -68,7 +78,9 @@ struct TFT_eSPI {
           if (g.alpha[j * g.w + i] < 64) continue;  // ignore faint antialiasing
           int col = x + g.dx + i, row = y - g.dy + j;
           if (col < 0 || col >= 240 || row < 0 || row >= 240) { ++clipped; continue; }
-          if (ink[row][col]) ++overlap;
+          if (in >= 0 && (col < card[in].x + 2 || col >= card[in].x + card[in].w - 2 ||
+                          row < card[in].y + 2 || row >= card[in].y + card[in].h - 2)) ++clipped;
+          if (ink[row][col] || bar[row][col]) ++overlap;
           ink[row][col] = true;
         }
       }
@@ -96,7 +108,26 @@ struct TFT_eSPI {
             ink[j][i] = true;
     }
   }
-  template<class... A> void fillRect(A...) {}
+  void markBar(int x, int y, int w, int h) {
+    for (int j = y; j < y + h; ++j)
+      for (int i = x; i < x + w; ++i) {
+        if (i < 0 || i >= 240 || j < 0 || j >= 240) { ++clipped; continue; }
+        if (ink[j][i]) ++overlap;
+        bar[j][i] = true;
+      }
+  }
+  // Bars inside overview cards are logged too ("bar88|"), so tests can count and measure them.
+  void fillRect(int x, int y, int w, int h, int) {
+    if (w != 2) return;
+    markBar(x, y, w, h);
+    if (cardAt(x, y) >= 0) text += "tick|";
+  }
   template<class... A> void fillSmoothCircle(A...) {}
-  template<class... A> void fillSmoothRoundRect(A...) {}
+  void fillSmoothRoundRect(int x, int y, int w, int h, int, int, int = 0) {
+    if (h == 84) card[cards++] = {x, y, w, h};
+    else if (h <= 12) {
+      markBar(x, y, w, h);
+      if (w > 3 && cardAt(x, y) >= 0) text += "bar" + std::to_string(w) + '|';
+    }
+  }
 };

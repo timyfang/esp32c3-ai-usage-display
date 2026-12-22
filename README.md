@@ -6,15 +6,15 @@
 
 | 詳細用量 · `classic` | 四格總覽 · `dashboard` | 圓錶 · `dials` |
 | :---: | :---: | :---: |
-| ![Claude 三列用量、重置倒數和用完預估](docs/images/v2/classic.png) | ![同時查看 Claude、GPT、AGY 和 Copilot 的用量](docs/images/v2/dashboard.png) | ![Antigravity 的四個圓錶與時間刻度](docs/images/v2/dials.png) |
-| 逐列查看餘裕與用完預估 | 同時比較最多四個服務 | 用白點對照已過的時間 |
+| ![Claude 三列用量、重置倒數和用完預估](docs/images/v2/classic.png) | ![四格各有服務名稱、百分比、一條進度條和重置時間](docs/images/v2/dashboard.png) | ![Antigravity 的四個圓錶與時間刻度](docs/images/v2/dials.png) |
+| 逐列查看餘裕與用完預估 | 最多四個服務，各顯示用得最多的額度和重置時間 | 用白點對照已過的時間 |
 
 | 遠距大字 · `big` | 桌面時鐘 · `clock` | 混合輪播 · `mix` |
 | :---: | :---: | :---: |
 | ![Claude 用量最高的額度達 91%，顯示紅框警示](docs/images/v2/big.png) | ![時間、日期和四個服務的用量條](docs/images/v2/clock.png) | ![混合輪播切到 Antigravity 詳情，列出四條額度](docs/images/v2/mix.png) |
 | 放大目前服務用量最高的額度 | 看時間也能掌握用量 | 依序顯示總覽與各服務詳情 |
 
-以上是從 SD2 的 240 × 240 畫面緩衝區擷取的 PNG，用量採用示範資料。
+以上是從 SD2 的 240 × 240 畫面緩衝區擷取的 PNG，用量採用示範資料。四格總覽是 v2.3.0 的新版面。
 
 安裝 v2.0.0 後，在專案資料夾執行下列指令就能切換到四格總覽。將 `dashboard` 換成上表任一代號即可切換介面，無須重新燒錄。預設為 `classic`，每 10 秒換頁。
 
@@ -55,7 +55,7 @@ python3 mac/ai_usage_bridge.py --page-style antigravity=dials
   - 重置時間用倒數和當地時間兩種方式顯示，例如「2 小時 13 分後重置」「今天 11:51」「週四 18:00」。
 - **USB 連線**。登入資料留在 Mac 上。方塊透過 USB 接收用量、時間、顯示設定與選用的事件提醒，無須連上 Wi-Fi。
 - **不用碰方塊**：方塊沒有按鍵，換頁、亮度、顏色、方向都從 Mac 設定。
-- **可以截圖**：`--screenshot` 把方塊畫面存成 PNG，方便除錯或分享。
+- **可以截圖**：`--screenshot` 把方塊畫面存成 PNG，方便除錯或分享。傳輸中掉了資料會自動重拍，不會存下錯位的圖。
 - **自動關屏**。可設定夜間時段，也能在 Mac 鎖定或關閉螢幕時同步關閉方塊背光。
 
 ## 運作方式
@@ -115,10 +115,10 @@ softwareupdate --install-rosetta --agree-to-license   # 只有 Apple 晶片的 M
 方塊用 USB 接上 Mac，確認找得到序列埠：
 
 ```bash
-ls /dev/cu.usbmodem*
+python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port
 ```
 
-應該印出類似 `/dev/cu.usbmodem1101` 的名稱。找不到的話，換一條資料線，直接插在 Mac 上，不要經過 Hub。
+應該印出類似 `/dev/cu.usbmodem1101` 的名稱。它只認 ESP32-C3，不會選到其他 USB 裝置。找不到的話，換一條資料線，直接插在 Mac 上，不要經過 Hub；找到不只一個的話，先拔掉其他 ESP32 裝置。
 
 #### 第 1 步：備份原廠韌體（必做）
 
@@ -126,9 +126,8 @@ ls /dev/cu.usbmodem*
 
 ```bash
 mkdir -p ~/sd2-ai-usage/backup
-PORT=$(ls /dev/cu.usbmodem* | head -n 1)
-esptool --chip esp32c3 --port "$PORT" --after no-reset read-flash 0 0x400000 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
-esptool --chip esp32c3 --port "$PORT" read-flash 0 0x400000 ~/sd2-ai-usage/backup/check.bin
+PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" --after no-reset read-flash 0 0x400000 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
+PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" read-flash 0 0x400000 ~/sd2-ai-usage/backup/check.bin
 cmp ~/sd2-ai-usage/backup/sd2_original_4MB.bin ~/sd2-ai-usage/backup/check.bin && echo 備份正確
 ls -l ~/sd2-ai-usage/backup/sd2_original_4MB.bin    # 大小要是 4194304
 rm ~/sd2-ai-usage/backup/check.bin
@@ -264,7 +263,7 @@ tail -n 30 ~/Library/Logs/sd2-ai-usage.log                          # 看背景�
 
 | 狀況 | 處理方式 |
 | --- | --- |
-| `ls /dev/cu.usbmodem*` 沒有東西 | 換一條能傳資料的線；直接插 Mac；拔掉再插上 |
+| `--find-port` 說找不到方塊 | 換一條能傳資料的線；直接插 Mac；拔掉再插上 |
 | `Resource busy`、`Failed to connect` | `--agent-stop` 暫停背景程式；拔掉方塊等 3 秒再插上，立刻重試 |
 | 編譯出現 `Bad CPU type in executable` | Apple 晶片的 Mac 要裝 Rosetta 2：`softwareupdate --install-rosetta --agree-to-license` |
 | `--check` 說「找到 USB 序列埠，但方塊沒有回應」 | 方塊還是原廠韌體，或韌體開機就當機；重做第 3 步（見 [燒錄說明.md](燒錄說明.md#疑難排解)） |
@@ -281,7 +280,7 @@ tail -n 30 ~/Library/Logs/sd2-ai-usage.log                          # 看背景�
 
 ```bash
 python3 mac/ai_usage_bridge.py --agent-stop
-PORT=$(ls /dev/cu.usbmodem* | head -n 1); esptool --chip esp32c3 --port "$PORT" write-flash 0x0 backup/sd2_original_4MB.bin
+PORT=$(python3 mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" write-flash 0x0 backup/sd2_original_4MB.bin
 bash mac/uninstall.sh
 ```
 

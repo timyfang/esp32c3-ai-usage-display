@@ -59,32 +59,12 @@ fi
 
 # --- 找方塊的序列埠：只認 Espressif（ESP32-C3 原生 USB）裝置 -------------
 # 依 USB 廠商／產品代碼（303A:1001）篩選，不會選到其他 USB 序列裝置。
-esp_ports() {
-  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import ai_usage_bridge as b
-print("\n".join(sorted(set(b.espressif_usb_ports()))))' "$ROOT/mac" 2>/dev/null || true
-}
+# 沒有或超過一個時，--find-port 會說明原因並失敗。
 if [ -z "$PORT" ]; then
-  FOUND="$(esp_ports)"
-  COUNT="$(printf '%s' "$FOUND" | grep -c . || true)"
-  if [ "$COUNT" = 1 ]; then
-    PORT="$FOUND"
-  elif [ "$COUNT" -gt 1 ]; then
-    echo "找到 $COUNT 個 ESP32 裝置，無法判斷哪一個是方塊："
-    printf '%s\n' "$FOUND" | sed 's/^/  /'
-    echo "請指定序列埠，例如：bash firmware/flash.sh $(printf '%s\n' "$FOUND" | head -n 1)"
+  PORT="$(python3 "$BRIDGE" --find-port)" || {
+    echo "也可以直接指定序列埠：bash firmware/flash.sh /dev/cu.usbmodemXXXX"
     exit 1
-  else
-    echo "找不到方塊（ESP32-C3）的 USB 序列埠。"
-    OTHERS="$(ls /dev/cu.usbmodem* 2>/dev/null || true)"
-    if [ -n "$OTHERS" ]; then
-      echo "  有其他 USB 序列裝置，但不是 ESP32-C3，所以不會寫入："
-      printf '%s\n' "$OTHERS" | sed 's/^/    /'
-      echo "  確定是方塊的話，可以直接指定：bash firmware/flash.sh /dev/cu.usbmodemXXXX"
-    fi
-    echo "  - 確認 USB 線能傳資料（不是只能充電的線）"
-    echo "  - 直接插在 Mac 上，不要經過 Hub，拔掉再插上"
-    exit 1
-  fi
+  }
 fi
 if [ ! -e "$PORT" ]; then
   echo "序列埠 $PORT 不存在。可用：$(ls /dev/cu.usbmodem* 2>/dev/null | tr '\n' ' ')"

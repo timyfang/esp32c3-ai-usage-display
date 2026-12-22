@@ -44,7 +44,7 @@ import tty
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 BOARD_ID = "sd2-c3"
 ESPRESSIF_VID = 0x303A
 ESPRESSIF_USB_JTAG_PID = 0x1001
@@ -1134,6 +1134,27 @@ def espressif_usb_ports():
         return []
 
 
+def cmd_find_port():
+    """Prints the cube's serial port for use in shell commands; fails unless exactly one fits."""
+    ports = sorted(set(espressif_usb_ports()))
+    if len(ports) == 1:
+        print(ports[0])
+        return 0
+    if ports:
+        lines = [f"找到 {len(ports)} 個 ESP32 裝置，無法判斷哪一個是方塊："]
+        lines += ["  " + p for p in ports]
+        lines.append("請先拔掉其他 ESP32 裝置，只留方塊。")
+    else:
+        lines = ["找不到方塊（ESP32-C3）的 USB 序列埠。"]
+        others = candidate_ports("auto")
+        if others:
+            lines.append("  有其他 USB 序列裝置，但不是 ESP32-C3：" + "、".join(others))
+        lines += ["  - 確認 USB 線能傳資料（不是只能充電的線）",
+                  "  - 直接插在 Mac 上，不要經過 Hub，拔掉再插上"]
+    print("\n".join(lines), file=sys.stderr)
+    return 1
+
+
 def pulse_normal_reset(path):
     """Pulses RTS (EN=LOW, DTR=HIGH -> normal flash boot, NOT bootloader) on a wedged ESP32-C3."""
     if not all(hasattr(termios, k) for k in ("TIOCMGET", "TIOCMSET", "TIOCM_DTR", "TIOCM_RTS")):
@@ -1340,8 +1361,27 @@ def cmd_once(cfg, demo):
 # ---------------------------------------------------------------------------
 # Screenshots (firmware 1.1.0+): the cube streams its screen buffer over USB
 # ---------------------------------------------------------------------------
+SNAP_END = b'\n{"type":"snap_end"}\n'  # sent right after the last pixel (sendScreenshot in main.cpp)
+SNAP_TRIES = 3
+
+
+class DamagedSnap(RuntimeError):
+    """The image arrived with bytes missing or added, so its rows would be shifted."""
+
+
 def grab_screen(cube, timeout=15.0):
-    """Returns (w, h, rgb565 big-endian bytes) of what the cube is showing."""
+    """Returns (w, h, rgb565 big-endian bytes) of what the cube is showing.
+    The USB driver can drop bytes when it stalls; such an image is taken again, never returned."""
+    for attempt in range(1, SNAP_TRIES + 1):
+        try:
+            return _grab_screen_once(cube, timeout)
+        except DamagedSnap as e:
+            if attempt == SNAP_TRIES:
+                raise RuntimeError(f"連續 {SNAP_TRIES} 次收到不完整的截圖（{e}），沒有存檔") from e
+            print(f"截圖資料不完整（{e}），重拍第 {attempt + 1} 次…")
+
+
+def _grab_screen_once(cube, timeout):
     cube.read_messages(0.3)  # drop anything still queued
     cube.buf = b""
     cube.send({"type": "snap"})
@@ -1370,10 +1410,13 @@ def grab_screen(cube, timeout=15.0):
                 raise RuntimeError("方塊回報錯誤：{}".format(msg.get("message")))
     if header is None:
         raise RuntimeError("方塊沒有回應截圖指令（需要韌體 1.1.0 以上）")
-    need = int(header["bytes"])
+    size = int(header["bytes"])
     data = cube.buf
     last_progress = time.time()
-    while len(data) < need and time.time() < deadline:
+    # The end marker, not the byte count, says the image is over: replies sent
+    # after a shortened image would otherwise fill up the missing bytes.
+    end = data.find(SNAP_END)
+    while end < 0 and len(data) < size + len(SNAP_END) and time.time() < deadline:
         r, _, _ = select.select([cube.fd], [], [], 0.2)
         if r:
             try:
@@ -1383,17 +1426,20 @@ def grab_screen(cube, timeout=15.0):
                     raise
                 chunk = b""
             if chunk:
+                seen = max(0, len(data) - len(SNAP_END))
                 data += chunk
+                end = data.find(SNAP_END, seen)
                 last_progress = time.time()
         elif time.time() - last_progress > 0.5:
             # When the image ends on a full 64-byte USB packet, macOS holds that
             # packet until more data arrives: ask for a reply to push it out.
             cube.send({"type": "hello"})
             last_progress = time.time()
-    if len(data) < need:
-        raise RuntimeError(f"截圖資料不完整（{len(data)} / {need} bytes）")
-    cube.buf = data[need:]
-    return int(header["w"]), int(header["h"]), data[:need]
+    if end != size:
+        cube.buf = b""
+        raise DamagedSnap("找不到結尾記號" if end < 0 else f"{end} / {size} bytes")
+    cube.buf = data[end + len(SNAP_END):]
+    return int(header["w"]), int(header["h"]), data[:size]
 
 
 def write_png(path, w, h, rgb565, swap_rb=False, scale=2):
@@ -1812,6 +1858,8 @@ def main():
     ap.add_argument("--sleep-with-mac", type=on_off, metavar="on|off",
                     help="Mac 鎖定或關閉螢幕時同步關閉方塊螢幕（搭配 --save）")
     ap.add_argument("--port", help="指定序列埠，或 auto")
+    ap.add_argument("--find-port", action="store_true",
+                    help="只印出方塊的序列埠（剛好一個 ESP32-C3 時），給手動燒錄指令使用")
     ap.add_argument("--save", action="store_true", help="把 --providers/--rotate-seconds/--poll-seconds/--sleep-with-mac/--port 存進設定檔")
     ap.add_argument("--invert", type=on_off, metavar="on|off", help="顏色反相")
     ap.add_argument("--swap-rb", type=on_off, metavar="on|off", help="紅藍互換")
@@ -1855,6 +1903,8 @@ def main():
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
 
+    if args.find_port:
+        return cmd_find_port()
     if args.preview_claude_hooks:
         return cmd_claude_hooks("preview")
     if args.install_claude_hooks:

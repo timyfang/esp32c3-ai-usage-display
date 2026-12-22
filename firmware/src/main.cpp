@@ -134,7 +134,10 @@ static void loadConfig() {
   prefs.end();
 }
 
+static uint32_t nvsWrites = 0;  // settings saved since power-on, reported in hello
+
 static void saveConfig() {
+  nvsWrites++;
   prefs.begin("sd2ai", false);
   prefs.putBool("inv", cfg.invert);
   prefs.putUChar("rot", cfg.rotation);
@@ -186,9 +189,11 @@ static void printConfigJson() {
 static void replyHello() {
   uint32_t recCount = rtcValid() ? g_rtc.recoverCount : 0;
   Serial.printf("{\"type\":\"hello\",\"fw\":\"%s\",\"board\":\"%s\",\"w\":240,\"h\":240,"
-                "\"heap\":%u,\"sprite\":%s,\"screen_off\":%s,\"usb_recoveries\":%u,\"config\":",
+                "\"heap\":%u,\"sprite\":%s,\"screen_off\":%s,\"usb_recoveries\":%u,"
+                "\"uptime_s\":%u,\"nvs_writes\":%u,\"config\":",
                 FW_VERSION, BOARD_ID, (unsigned)ESP.getFreeHeap(), sprOk ? "true" : "false",
-                screenOff ? "true" : "false", (unsigned)recCount);
+                screenOff ? "true" : "false", (unsigned)recCount, (unsigned)(millis() / 1000),
+                (unsigned)nvsWrites);
   printConfigJson();
   Serial.print("}\n");
 }

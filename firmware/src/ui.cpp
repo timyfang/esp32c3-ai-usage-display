@@ -229,6 +229,30 @@ static void formatShortCountdown(char* out, size_t len, uint32_t resetEpoch, uin
   else            snprintf(out, len, "%ld 分後", m < 1 ? 1L : m);
 }
 
+// One character for the kind of quota: hours, day, week or month ("" if unknown).
+static const char* windowMark(const UsageRow& row) {
+  if (strstr(row.label, "小時")) return "時";
+  if (strstr(row.label, "每日")) return "日";
+  if (strstr(row.label, "週"))   return "週";
+  if (strstr(row.label, "每月")) return "月";
+  if (row.windowMin == 0)      return "";
+  if (row.windowMin < 1440)    return "時";
+  if (row.windowMin < 10080)   return "日";
+  if (row.windowMin < 28 * 1440) return "週";
+  return "月";
+}
+
+// Overview cards: the largest unit only, spelled out so it needs no explanation.
+static void formatCoarseReset(char* out, size_t len, uint32_t resetEpoch, uint32_t now) {
+  out[0] = '\0';
+  if (resetEpoch == 0 || now == 0) return;
+  long secs = (long)((int64_t)resetEpoch - (int64_t)now);
+  if (secs <= 0)          snprintf(out, len, "即將重置");
+  else if (secs >= 86400) snprintf(out, len, "%ld 天後重置", secs / 86400);
+  else if (secs >= 3600)  snprintf(out, len, "%ld 時後重置", secs / 3600);
+  else                    snprintf(out, len, "%ld 分後重置", secs < 60 ? 1L : secs / 60);
+}
+
 static void formatCountdown(char* out, size_t len, uint32_t resetEpoch, uint32_t now) {
   out[0] = '\0';
   if (resetEpoch == 0) return;
@@ -324,7 +348,7 @@ static bool paceFraction(const UsageRow& row, uint32_t now, float& out) {
 // Building blocks
 // ---------------------------------------------------------------------------
 static void drawBar(TFT_eSPI& g, int x, int y, int w, int h, const UsageRow& row, uint32_t now,
-                    uint16_t bg) {
+                    uint16_t bg, bool tick = true) {
   const int r = h / 2;
   g.fillSmoothRoundRect(x, y, w, h, r, C(COL_TRACK), C(bg));
   int fw = (int)((row.pct / 100.0f) * w + 0.5f);
@@ -333,7 +357,7 @@ static void drawBar(TFT_eSPI& g, int x, int y, int w, int h, const UsageRow& row
     g.fillSmoothRoundRect(x, y, fw, h, r, C(levelColor(row.pct)));  // blends into the track
   }
   float e;
-  if (paceFraction(row, now, e)) {  // white tick: how much of the window has passed
+  if (tick && paceFraction(row, now, e)) {  // white tick: how much of the window has passed
     int mx = x + (int)(e * (float)(w - 2) + 0.5f);
     g.fillRect(mx, y - 3, 2, h + 6, C(COL_TEXT));
   }
@@ -854,53 +878,28 @@ static void drawDashboardView(TFT_eSPI& g, const AppState& st, const DisplayConf
     g.drawRoundRect(x, y, cw, ch, 10, C(border));
     if (lv >= 1) g.drawRoundRect(x + 1, y + 1, cw - 2, ch - 2, 9, C(border));
 
-    g.fillSmoothCircle(x + 11, y + 14, 3, C(accentFor(v.name)), C(COL_CARD));
-    text(g, F_TINY, L_BASELINE, COL_MUTED, COL_CARD, shortProviderName(v.name), x + 19, y + 18);
+    g.fillSmoothRoundRect(x + 9, y + 7, 3, 12, 1, C(accentFor(v.name)), C(COL_CARD));
+    const Font nameFont = textW(g, F_LABEL, v.name) <= cw - 20 ? F_LABEL : F_SMALL;
+    text(g, nameFont, L_BASELINE, COL_TEXT, COL_CARD, v.name, x + 16, y + 19);
 
     if (v.error[0]) {
       g_staleDim = false;
       text(g, F_SMALL, C_BASELINE, COL_RED, COL_CARD, "無法讀取", x + cw / 2, y + 54);
     } else if (v.rowCount == 0) {
-      text(g, F_TINY, C_BASELINE, COL_DIM, COL_CARD, "無資料", x + cw / 2, y + 54);
+      text(g, F_SMALL, C_BASELINE, COL_DIM, COL_CARD, "無資料", x + cw / 2, y + 54);
     } else {
-      uint8_t ti = topRowIndex(v);
-      const UsageRow& top = v.rows[ti];
-      char sl[20];
-      shortRowLabel(sl, sizeof(sl), top.label);
-
+      // One quota per card, the most used one: number, bar and reset all belong to it.
+      const UsageRow& top = v.rows[topRowIndex(v)];
       char num[8];
       snprintf(num, sizeof(num), "%d", displayPct(top.pct));
-      int pw = textW(g, F_TINY, "%");
-      Font nf = (top.pct >= 100.0f) ? F_TITLE : F_NUM;
-      const int labelSpace = cw - 22 - pw - textW(g, nf, num);
-      if (textW(g, F_TINY, sl) <= labelSpace) {
-        text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, sl, x + 9, y + 43);
-      }
-      text(g, nf, R_BASELINE, levelColor(top.pct), COL_CARD, num, x + cw - 8 - pw - 1, y + 46);
-      text(g, F_TINY, L_BASELINE, COL_DIM, COL_CARD, "%", x + cw - 8 - pw, y + 46);
-
-      if (v.rowCount == 1) {
-        drawBar(g, x + 9, y + 58, cw - 18, 7, v.rows[0], now, COL_CARD);
-        char pace[32] = "";
-        uint16_t paceCol = COL_DIM;
-        if (top.hasPace) formatPace(pace, sizeof(pace), top, sampleAge(v, now), paceCol);
-        if (textW(g, F_TINY, pace) > cw - 18) {
-          // The narrow cards can fit "23時54分用完" without the prefix and spaces.
-          char* dst = pace;
-          const char* src = startsWithNoCase(pace, "約 ") ? pace + strlen("約 ") : pace;
-          for (; *src; ++src) if (*src != ' ') *dst++ = *src;
-          *dst = '\0';
-        }
-        if (pace[0]) text(g, F_TINY, L_BASELINE, paceCol, COL_CARD, pace, x + 9, y + 78);
-      } else {
-        // Show primary row + highest secondary/other row as two crisp mini bars
-        uint8_t secondIdx = 1;
-        for (uint8_t k = 2; k < v.rowCount; k++) {
-          if (v.rows[k].pct > v.rows[secondIdx].pct) secondIdx = k;
-        }
-        drawBar(g, x + 9, y + 56, cw - 18, 5, v.rows[0], now, COL_CARD);
-        drawBar(g, x + 9, y + 69, cw - 18, 5, v.rows[secondIdx], now, COL_CARD);
-      }
+      text(g, F_NUM, L_BASELINE, levelColor(top.pct), COL_CARD, num, x + 9, y + 46);
+      text(g, F_LABEL, L_BASELINE, COL_DIM, COL_CARD, "%", x + 12 + textW(g, F_NUM, num), y + 46);
+      const char* mark = windowMark(top);
+      if (mark[0]) text(g, F_LABEL, R_BASELINE, COL_MUTED, COL_CARD, mark, x + cw - 9, y + 46);
+      drawBar(g, x + 9, y + 53, cw - 18, 6, top, now, COL_CARD, false);
+      char reset[24];
+      formatCoarseReset(reset, sizeof(reset), top.resetEpoch, now);
+      if (reset[0]) text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_CARD, reset, x + 9, y + 77);
     }
     g_staleDim = false;
   }

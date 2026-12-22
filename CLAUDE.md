@@ -39,7 +39,7 @@
 ## 在 Claude Code 裡執行指令的注意事項
 
 - 工作目錄會沿用上一個指令，所以每個指令都用絕對路徑（`~/sd2-ai-usage/...`），不要用相對的 `cd firmware`、`cd mac`。
-- 環境變數不會在不同指令之間保留。每個需要序列埠的指令，都在**同一行**重新取得：`PORT=$(ls /dev/cu.usbmodem* | head -n 1); …`，或直接寫入實際路徑。
+- 環境變數不會在不同指令之間保留。每個需要序列埠的指令，都在**同一行**重新取得：`PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && …`，或直接寫入實際路徑。
 - 不要執行不會結束的指令：用 `python3 ai_usage_bridge.py --demo --once`（不要不加 `--once`），用 `tail -n 30`（不要 `tail -f`）。
 - 第一次編譯要下載工具鏈，可能超過一般指令的逾時：請設定較長的逾時（最多 10 分鐘）或在背景執行，並分成「下載工具 → 編譯 → 燒錄」三段。
 - 如果 `brew` 找不到，但 `/opt/homebrew/bin/brew` 存在，在指令前加上 `eval "$(/opt/homebrew/bin/brew shellenv)";`。
@@ -67,14 +67,14 @@
      並照它最後列出的 Next steps 做完，然後告訴你。
    - 缺 esptool 或 PlatformIO：`brew install esptool platformio`。
    - Apple 晶片（`uname -m` 是 `arm64`）：ESP32-C3 的編譯器只有 Intel 版，需要 Rosetta 2。`arch -x86_64 /usr/bin/true` 失敗就請使用者自己在終端機執行 `softwareupdate --install-rosetta --agree-to-license`（要同意授權條款，規則 5）。
-3. 找序列埠：`ls /dev/cu.usbmodem*`。沒有的話，請使用者換一條能傳資料的 USB 線，直接插在 Mac 上（不經過 Hub），再重試。
+3. 找序列埠：`python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port`。它只認 ESP32-C3，剛好一個時印出路徑；沒有或超過一個時會說明原因並失敗，照它的說明請使用者處理（換一條能傳資料的 USB 線、直接插在 Mac 上、拔掉其他 ESP32 裝置），再重試。
 
 ### 第 1 步：備份原廠韌體（必做）
 
 ```bash
 mkdir -p ~/sd2-ai-usage/backup
-PORT=$(ls /dev/cu.usbmodem* | head -n 1); esptool --chip esp32c3 --port "$PORT" --after no-reset read-flash 0 0x400000 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
-PORT=$(ls /dev/cu.usbmodem* | head -n 1); esptool --chip esp32c3 --port "$PORT" read-flash 0 0x400000 ~/sd2-ai-usage/backup/check.bin
+PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" --after no-reset read-flash 0 0x400000 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
+PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" read-flash 0 0x400000 ~/sd2-ai-usage/backup/check.bin
 cmp ~/sd2-ai-usage/backup/sd2_original_4MB.bin ~/sd2-ai-usage/backup/check.bin && ls -l ~/sd2-ai-usage/backup/sd2_original_4MB.bin
 ```
 
@@ -104,7 +104,7 @@ cd ~/sd2-ai-usage/firmware && pio run -e sd2_c3                  # 只編譯
 - 編譯成功後，**先徵求使用者同意**，再燒錄：
 
 ```bash
-cd ~/sd2-ai-usage/firmware && PORT=$(ls /dev/cu.usbmodem* | head -n 1) && pio run -e sd2_c3 -t upload --upload-port "$PORT"
+cd ~/sd2-ai-usage/firmware && PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && pio run -e sd2_c3 -t upload --upload-port "$PORT"
 ```
 
 - 也可以在使用者同意後用 `bash ~/sd2-ai-usage/firmware/flash.sh --yes`（會自動暫停／重啟背景程式）。
@@ -162,6 +162,6 @@ cd ~/sd2-ai-usage/mac && bash install.sh claude codex
 
 ```bash
 python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --agent-stop
-PORT=$(ls /dev/cu.usbmodem* | head -n 1); esptool --chip esp32c3 --port "$PORT" write-flash 0x0 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
+PORT=$(python3 ~/sd2-ai-usage/mac/ai_usage_bridge.py --find-port) && esptool --chip esp32c3 --port "$PORT" write-flash 0x0 ~/sd2-ai-usage/backup/sd2_original_4MB.bin
 bash ~/sd2-ai-usage/mac/uninstall.sh
 ```
