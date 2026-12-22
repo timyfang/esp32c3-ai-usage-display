@@ -750,6 +750,93 @@ class TestSpec11Screenshots(unittest.TestCase):
             self.assertIn("截圖失敗", out)
 
 
+class FakePagesCube:
+    """Shows the page the firmware would: dashboard, clock and mix start with an overview."""
+
+    def __init__(self, style, obeys=True, lose=None):
+        self.style, self.obeys, self.sent, self.shown = style, obeys, [], []
+        self.lose, self.configs = lose, 0  # lose every other config "command" or "reply"
+
+    def send(self, msg):
+        self.sent.append(msg)
+        if msg["type"] == "config":
+            self.configs += 1
+            if self.obeys and not (self.lose == "command" and self.configs % 2):
+                self.style = msg["style"]
+
+    def wait_for(self, msg_type, timeout):
+        if msg_type == "config" and self.lose and self.configs % 2:
+            return None
+        return {"type": msg_type, "config": {"style": self.style}}
+
+    def close(self):
+        pass
+
+    def grab(self, cube):
+        overview = self.style in ("dashboard", "clock", "mix")
+        page = self.sent[-1]["providers"][0]
+        self.shown.append("overview" if overview else (page["name"], page.get("style", self.style)))
+        return 1, 1, b"\0\0"
+
+
+class TestAllPagesScreenshot(unittest.TestCase):
+    CFG = {"port": "auto", "page_styles": {"antigravity": "dials"}, "rotate_seconds": 10}
+
+    def _run(self, cube, grab=None, info=None):
+        info = {"config": {"style": cube.style}} if info is None else info
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out), \
+             mock.patch.object(bridge, "connect", return_value=(cube, info)), \
+             mock.patch.object(bridge, "grab_screen", side_effect=grab or cube.grab), \
+             mock.patch.object(bridge.time, "sleep"):
+            rc = bridge.cmd_screenshot(self.CFG, os.path.join(tmp, "a.png"), True, True, 1)
+            return rc, sorted(os.listdir(tmp)), out.getvalue()
+
+    def test_every_style_captures_each_service_page(self):
+        for style in bridge.UI_STYLES:
+            with self.subTest(style=style):
+                cube = FakePagesCube(style)
+                rc, files, _ = self._run(cube)
+                self.assertEqual((rc, files), (0, ["a-1.png", "a-2.png", "a-3.png", "a-4.png"]))
+                own = "classic" if style in ("dashboard", "clock", "mix") else style
+                self.assertEqual(cube.shown, [("Claude", own), ("ChatGPT", own),
+                                              ("Antigravity", "dials"), ("Copilot", own)])
+                self.assertEqual(cube.style, style)  # put back
+                self.assertEqual(len(cube.sent[-1]["providers"]), 4)  # full rotation comes last
+                if own == style:
+                    self.assertNotIn("config", [m["type"] for m in cube.sent])
+
+    def test_lost_command_or_reply_is_repeated(self):
+        for lose in ("command", "reply"):
+            with self.subTest(lose=lose):
+                cube = FakePagesCube("mix", lose=lose)
+                rc, files, _ = self._run(cube)
+                self.assertEqual((rc, len(files), cube.style, cube.configs), (0, 4, "mix", 4))
+                self.assertNotIn("overview", cube.shown)
+
+    def test_style_is_restored_after_a_failure(self):
+        for error in (RuntimeError("壞圖"), OSError("拔掉了"), KeyboardInterrupt()):
+            with self.subTest(error=repr(error)):
+                cube = FakePagesCube("mix")
+                grab = mock.Mock(side_effect=[(1, 1, b"\0\0"), error])
+                if isinstance(error, KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run(cube, grab)
+                else:
+                    self.assertEqual(self._run(cube, grab)[0], 1)
+                self.assertEqual(cube.style, "mix")
+
+    def test_refused_switch_saves_nothing(self):
+        rc, files, out = self._run(FakePagesCube("mix", obeys=False))
+        self.assertEqual((rc, files), (1, []))
+        self.assertIn("截圖失敗", out)
+
+    def test_old_firmware_without_styles(self):
+        cube = FakePagesCube("classic")
+        self.assertEqual(self._run(cube, info={"config": {}})[0], 0)
+        self.assertNotIn("config", [m["type"] for m in cube.sent])
+
+
 class TestSpec12FindPort(unittest.TestCase):
     def run_find(self, esp, others=()):
         out, err = io.StringIO(), io.StringIO()

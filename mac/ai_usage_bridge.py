@@ -20,6 +20,7 @@ Common commands (run from the folder that holds this file):
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import difflib
 import errno
@@ -44,7 +45,7 @@ import tty
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 BOARD_ID = "sd2-c3"
 ESPRESSIF_VID = 0x303A
 ESPRESSIF_USB_JTAG_PID = 0x1001
@@ -1305,6 +1306,20 @@ def cmd_check(cfg):
     return 0 if ok else 1
 
 
+def send_config(cube, changes, tries=3):
+    """Applies display settings and returns what the cube reports ({} if it never answers).
+
+    A command or its reply can get lost while the cube saves a change. Repeating the
+    same settings is harmless: the cube only writes to flash when something differs."""
+    got = {}
+    for _ in range(tries):
+        cube.send(dict({"type": "config"}, **changes))
+        got = (cube.wait_for("config", 1.5) or {}).get("config") or got
+        if got and all(got.get(k) == v for k, v in changes.items()):
+            break
+    return got
+
+
 def cmd_display(cfg, changes):
     cfg["display"].update(changes)
     save_config(cfg)
@@ -1314,11 +1329,8 @@ def cmd_display(cfg, changes):
     cube, info = connect(cfg.get("port"), quiet=True)
     if cube:
         try:
-            msg = dict({"type": "config"}, **changes)
-            cube.send(msg)
-            reply = cube.wait_for("config", 3.0)
-            got = (reply or {}).get("config")
-            print("方塊已套用：{}".format(json.dumps(got if got else "（沒有回覆）")))
+            got = send_config(cube, changes)
+            print("方塊已套用：{}".format(json.dumps(got) if got else "（沒有回覆）"))
             if "night_start" in changes and got and "night_start" not in got:
                 print("注意：方塊的韌體 {} 還不支援夜間關螢幕，請先燒錄 1.2.0 以上的版本"
                       "（bash firmware/flash.sh）。設定已存好，燒完會自動套用。".format(info.get("fw")))
@@ -1474,6 +1486,24 @@ def agent_running():
     return r.returncode == 0
 
 
+def set_cube_style(cube, style):
+    if send_config(cube, {"style": style}).get("style") != style:
+        raise RuntimeError(f"方塊沒有切換到 {style} 版型")
+
+
+@contextlib.contextmanager
+def single_page_style(cube, style):
+    """dashboard, clock and mix open on an overview: use classic meanwhile, then put it back."""
+    if style is None or style in PAGE_STYLES:  # None: firmware older than 2.0.0
+        yield
+        return
+    try:
+        set_cube_style(cube, "classic")
+        yield
+    finally:
+        set_cube_style(cube, style)
+
+
 def cmd_screenshot(cfg, path, all_pages, demo, scale):
     paused = False
     cube, info = connect(cfg.get("port"), quiet=True)
@@ -1507,14 +1537,15 @@ def cmd_screenshot(cfg, path, all_pages, demo, scale):
                 providers = fetch_all(cb, cfg["providers"])
             providers = with_page_styles(providers, cfg["page_styles"])
             stem, ext = os.path.splitext(path)
-            for i, prov in enumerate(providers, 1):
-                cube.send(build_frame([prov], 0))  # one page, no rotation
-                cube.wait_for("ack", 3.0)
-                time.sleep(0.3)
-                w, h, data = grab_screen(cube)
-                out = f"{stem}-{i}{ext or '.png'}"
-                write_png(out, w, h, data, swap_rb, scale)
-                saved.append(out)
+            with single_page_style(cube, (info.get("config") or {}).get("style")):
+                for i, prov in enumerate(providers, 1):
+                    cube.send(build_frame([prov], 0))  # one page, no rotation
+                    cube.wait_for("ack", 3.0)
+                    time.sleep(0.3)
+                    w, h, data = grab_screen(cube)
+                    out = f"{stem}-{i}{ext or '.png'}"
+                    write_png(out, w, h, data, swap_rb, scale)
+                    saved.append(out)
             # Put the full rotation back (the background program does this too).
             cube.send(build_frame(providers, cfg["rotate_seconds"]))
             cube.wait_for("ack", 3.0)
