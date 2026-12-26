@@ -202,11 +202,7 @@ static void shortRowLabel(char* out, size_t len, const char* label) {
   if (strstr(label, "方案")) { snprintf(out, len, "方案"); return; }
   if (strstr(label, "Auto")) { snprintf(out, len, "Auto"); return; }
   if (strstr(label, "API"))  { snprintf(out, len, "API"); return; }
-  if (strstr(label, "Gemini") && strstr(label, "5"))      { snprintf(out, len, "G 5h"); return; }
-  if (strstr(label, "Gemini") && strstr(label, "週"))     { snprintf(out, len, "G 週"); return; }
-  if (strstr(label, "Claude/GPT") && strstr(label, "5"))  { snprintf(out, len, "3P 5h"); return; }
-  if (strstr(label, "Claude/GPT") && strstr(label, "週")) { snprintf(out, len, "3P 週"); return; }
-  if (strstr(label, "5 小時") || strstr(label, "5h"))      { snprintf(out, len, "5h"); return; }
+  if (strstr(label, "5 小時") || strstr(label, "5h"))      { snprintf(out, len, "5 小時"); return; }
   if (strstr(label, "模型"))                               { snprintf(out, len, "模型"); return; }
   if (strstr(label, "每週"))                               { snprintf(out, len, "每週"); return; }
   if (strstr(label, "每日"))                               { snprintf(out, len, "每日"); return; }
@@ -732,7 +728,7 @@ static void drawClassicContent(TFT_eSPI& g, const ProviderView& v, uint32_t now,
 }
 
 static void drawMiniArc(TFT_eSPI& g, int cx, int cy, int r, int ir, const UsageRow& row,
-                        uint32_t now) {
+                        uint32_t now, bool timeDot = true) {
   const uint32_t a0 = 40;
   const uint32_t a1 = 320;
   g.drawSmoothArc(cx, cy, r, ir, a0, a1, C(COL_TRACK), C(COL_BG), true);
@@ -742,7 +738,7 @@ static void drawMiniArc(TFT_eSPI& g, int cx, int cy, int r, int ir, const UsageR
     g.drawSmoothArc(cx, cy, r, ir, a0, ae, C(levelColor(row.pct)), C(COL_BG), true);
   }
   float e;
-  if (paceFraction(row, now, e)) {
+  if (timeDot && paceFraction(row, now, e)) {
     float ang = ((float)a0 + (float)(a1 - a0) * e) * (float)DEG_TO_RAD;
     float rm = (float)(r + ir) / 2.0f;
     int px = cx - (int)lroundf(rm * sinf(ang));
@@ -752,8 +748,66 @@ static void drawMiniArc(TFT_eSPI& g, int cx, int cy, int r, int ir, const UsageR
   }
 }
 
+// SPEC-16: Antigravity reports quotas of two families. Each family gets one big
+// dial with its most used quota; the other quota is one line of text below.
+struct DialFamily {
+  const char* name;
+  const UsageRow* top;    // most used quota; the longer window wins a tie
+  const UsageRow* other;  // nullptr when the family has a single quota
+};
+
+// False unless every row belongs to one of these families, at most two rows each.
+static bool splitFamilies(const ProviderView& v, DialFamily (&fam)[2]) {
+  fam[0] = {"Gemini", nullptr, nullptr};
+  fam[1] = {"Claude/GPT", nullptr, nullptr};
+  for (uint8_t i = 0; i < v.rowCount; i++) {
+    const UsageRow& r = v.rows[i];
+    DialFamily* f = startsWithNoCase(r.label, fam[0].name) ? &fam[0]
+                  : startsWithNoCase(r.label, fam[1].name) ? &fam[1] : nullptr;
+    if (!f || f->other) return false;
+    if (!f->top) { f->top = &r; continue; }
+    const bool higher = r.pct > f->top->pct ||
+                        (r.pct == f->top->pct && r.windowMin > f->top->windowMin);
+    f->other = higher ? f->top : &r;
+    if (higher) f->top = &r;
+  }
+  return v.rowCount > 0;
+}
+
+static void drawFamilyDial(TFT_eSPI& g, const DialFamily& f, int cx, uint32_t now) {
+  const UsageRow& r = *f.top;
+  const int cy = 112;
+  text(g, F_LABEL, C_BASELINE, COL_TEXT, COL_BG, f.name, cx, 58);
+  drawMiniArc(g, cx, cy, 45, 36, r, now, false);
+
+  char buf[40];
+  snprintf(buf, sizeof(buf), "%d", displayPct(r.pct));
+  const int nw = textW(g, F_NUM, buf);
+  const int x0 = cx - (nw + 1 + textW(g, F_LABEL, "%")) / 2;
+  text(g, F_NUM, L_BASELINE, COL_TEXT, COL_BG, buf, x0, cy + 6);
+  text(g, F_LABEL, L_BASELINE, COL_MUTED, COL_BG, "%", x0 + nw + 1, cy + 6);
+
+  char label[20];
+  shortRowLabel(label, sizeof(label), r.label);
+  text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, label, cx, cy + 28);
+  formatCoarseReset(buf, sizeof(buf), r.resetEpoch, now);
+  if (buf[0]) text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, buf, cx, 178);
+  if (f.other) {
+    shortRowLabel(label, sizeof(label), f.other->label);
+    snprintf(buf, sizeof(buf), "%s %d%%", label, displayPct(f.other->pct));
+    text(g, F_LABEL, C_BASELINE, COL_DIM, COL_BG, buf, cx, 202);
+  }
+}
+
 static void drawDialsContent(TFT_eSPI& g, const ProviderView& v, uint32_t now, int32_t tz,
                              uint32_t sampleAgeSec) {
+  DialFamily fam[2];
+  if (splitFamilies(v, fam)) {
+    const bool both = fam[0].top && fam[1].top;
+    if (fam[0].top) drawFamilyDial(g, fam[0], both ? 62 : W / 2, now);
+    if (fam[1].top) drawFamilyDial(g, fam[1], both ? 178 : W / 2, now);
+    return;
+  }
   if (v.rowCount == 0) {
     text(g, F_LABEL, C_BASELINE, COL_MUTED, COL_BG, "沒有額度資料", W / 2, 128);
   } else if (v.rowCount == 1) {

@@ -4,7 +4,7 @@
 //
 //   {"type":"hello"}
 //   {"type":"ping","now":1765180000,"tz":480}     (lightweight keepalive, SPEC-2)
-//   {"type":"usage","now":1765180000,"tz":480,"rotate":10,
+//   {"type":"usage","now":1765180000,"tz":480,"rotate":10,"smart":true,
 //    "providers":[{"name":"Claude","updated":1765179900,"error":"","hint":"","stale":false,
 //                  "rows":[{"label":"5h session","pct":37.5,"reset":1765190000,"win":300}]}]}
 //   {"type":"config","invert":true,"rotation":0,"swap_rb":false,

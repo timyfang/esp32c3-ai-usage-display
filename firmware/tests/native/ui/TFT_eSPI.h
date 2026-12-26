@@ -21,6 +21,7 @@ struct TFT_eSPI {
   int cards = 0;
   int clipped = 0, overlap = 0, missing = 0;
   std::string text;
+  std::string dials;              // centre of every arc, "62|178|"
 
   // VLW fields are signed, big-endian 32-bit integers.
   static int field(const uint8_t* p) {
@@ -96,6 +97,7 @@ struct TFT_eSPI {
   template<class... A> void drawRoundRect(A...) {}
   void drawSmoothArc(int cx, int cy, int r, int ir, int start, int end, int, int, bool round) {
     if (!round) return;
+    if (dials.find(std::to_string(cx) + '|') == std::string::npos) dials += std::to_string(cx) + '|';
     // Sweep a round brush from the first cap through the last. Overlapping
     // progress and track strokes are intentional, only text checks this mask.
     const double mid = (r + ir) / 2.0, radius = (r - ir) / 2.0;

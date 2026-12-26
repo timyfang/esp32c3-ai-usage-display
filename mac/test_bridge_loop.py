@@ -14,7 +14,7 @@ class EndLoop(Exception):
 
 
 class TestBridgeLoop(unittest.TestCase):
-    def run_bridge(self, until, locked, fetch, hello_at=None, alert_at=None):
+    def run_bridge(self, until, locked, fetch, hello_at=None, alert_at=None, mtime=lambda: 0):
         now = 0
         sent = []
         first_result = threading.Event()
@@ -60,7 +60,7 @@ class TestBridgeLoop(unittest.TestCase):
                    providers=["claude", "codex", "antigravity", "copilot"])
         clock = mock.Mock(time=lambda: 1800000000 + now, monotonic=lambda: 10000 + now, sleep=advance)
         with mock.patch.multiple(
-            bridge, time=clock, select=mock.Mock(select=wait), config_mtime=lambda: 0,
+            bridge, time=clock, select=mock.Mock(select=wait), config_mtime=mtime,
             connect=lambda *a, **kw: (cube, hello), is_mac_locked_or_asleep=lambda: locked(now),
             find_codexbar=lambda: "/mock", fetch_all=poll, log=mock.Mock(),
             IPC_SOCKET_PATH="", open_ipc_socket=mock.Mock(), drain_ipc_messages=drain,
@@ -110,6 +110,25 @@ class TestBridgeLoop(unittest.TestCase):
                             for t, m in frames))
         self.assertTrue(any(t >= 25 and m.get("style") == "dials" for t, m in frames))
         self.assertTrue(any(t >= 25 and m.get("providers") == data for t, m in frames))
+
+    def test_rotate_mode_change_is_sent_at_once(self):
+        """SPEC-17: switching the mode while the program runs resends the usage frame."""
+        data = bridge.demo_providers()
+        modes = iter(["fixed"])
+        cfg = dict(bridge.DEFAULT_CONFIG, providers=["claude", "codex", "antigravity", "copilot"])
+        changed = {"at": None}
+
+        def locked(t):
+            if t >= 20 and changed["at"] is None:
+                changed["at"] = t
+            return False
+
+        with mock.patch.object(bridge, "load_config", lambda: dict(cfg, rotate_mode=next(modes))):
+            frames = self.run_bridge(40, locked, lambda *a, **kw: data,
+                                     mtime=lambda: 1 if changed["at"] is not None else 0)
+        usage = [(t, m["smart"]) for t, m in frames if m["type"] == "usage"]
+        self.assertEqual([smart for _, smart in usage], [True, False])
+        self.assertLessEqual(usage[1][0] - changed["at"], 3)
 
 
 if __name__ == "__main__":

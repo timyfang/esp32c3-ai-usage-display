@@ -9,6 +9,7 @@ import sys
 import tempfile
 import termios
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -780,7 +781,7 @@ class FakePagesCube:
 
 
 class TestAllPagesScreenshot(unittest.TestCase):
-    CFG = {"port": "auto", "page_styles": {"antigravity": "dials"}, "rotate_seconds": 10}
+    CFG = {"port": "auto", "page_styles": {"antigravity": "dials"}, "rotate_seconds": 10, "rotate_mode": "smart"}
 
     def _run(self, cube, grab=None, info=None):
         info = {"config": {"style": cube.style}} if info is None else info
@@ -835,6 +836,71 @@ class TestAllPagesScreenshot(unittest.TestCase):
         cube = FakePagesCube("classic")
         self.assertEqual(self._run(cube, info={"config": {}})[0], 0)
         self.assertNotIn("config", [m["type"] for m in cube.sent])
+
+
+class TestSpec17RotateMode(unittest.TestCase):
+    def test_mode_is_sent_with_usage_and_changes_the_signature(self):
+        demo = bridge.demo_providers()
+        self.assertIs(bridge.build_frame(demo, 10, True)["smart"], True)
+        self.assertIs(bridge.build_frame(demo, 10, False)["smart"], False)
+        self.assertNotEqual(bridge.frame_signature(demo, 10, True), bridge.frame_signature(demo, 10, False))
+
+    def test_option_is_saved_and_defaults_to_smart(self):
+        run = TestSpec8V2StylesAndFourRows._run_main
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                f.write('{"providers": ["claude"], "display": {"brightness": 30}}')
+            rc, cfg, conn, loop = run(self, tmp, "--rotate-mode", "fixed")
+            self.assertEqual((rc, cfg["rotate_mode"]), (0, "fixed"))
+            self.assertEqual(cfg["display"], {"brightness": 30})  # not a cube setting: nothing written there
+            conn.assert_not_called()
+            loop.assert_not_called()
+            self.assertEqual(run(self, tmp, "--rotate-mode", "smart")[1]["rotate_mode"], "smart")
+            for text in ('{}', '{"rotate_mode": "fast"}'):
+                with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                with mock.patch.object(bridge, "CONFIG_PATH", os.path.join(tmp, "config.json")):
+                    self.assertEqual(bridge.load_config()["rotate_mode"], "smart")
+
+
+class TestSpec18ParallelReads(unittest.TestCase):
+    PIDS = ["claude", "codex", "antigravity", "copilot"]
+
+    def _read(self, delay=0.0, broken=()):
+        """Runs fetch_all against a fake CodexBar; returns (entries, log lines, seconds)."""
+        lines = []
+
+        def run(cmd, timeout=None, **kwargs):
+            pid = cmd[cmd.index("--provider") + 1]
+            # Finish in reverse order, so the result order cannot come from completion order.
+            time.sleep(delay - 0.05 * self.PIDS.index(pid) if delay else 0)
+            if broken and pid == broken[0]:
+                raise bridge.subprocess.TimeoutExpired(cmd, timeout)
+            if pid in broken:
+                return mock.Mock(stdout=b"", stderr=b"boom", returncode=1)
+            pct = 10 * (1 + self.PIDS.index(pid))
+            out = bridge.json.dumps([{"provider": pid, "usage": {
+                "primary": {"usedPercent": pct, "windowMinutes": 300}}}])
+            return mock.Mock(stdout=out.encode(), stderr=b"", returncode=0)
+
+        t0 = time.monotonic()
+        with mock.patch.object(bridge.subprocess, "run", run), \
+                mock.patch.object(bridge, "log", lines.append):
+            entries = bridge.fetch_all("/mock", self.PIDS)
+        return entries, lines, time.monotonic() - t0
+
+    def test_all_providers_are_read_at_once_in_order(self):
+        entries, lines, seconds = self._read(delay=1.0)
+        self.assertLess(seconds, 2.0)  # one after another would take about 3.7 s
+        self.assertEqual([e["name"] for e in entries], [bridge.PROVIDERS[p][0] for p in self.PIDS])
+        self.assertEqual([e["rows"][0]["pct"] for e in entries], [10, 20, 30, 40])
+        self.assertEqual([line.split()[0] for line in lines], self.PIDS)
+
+    def test_timeout_or_failure_leaves_the_others_alone(self):
+        entries, lines, _ = self._read(broken=("claude", "antigravity"))
+        self.assertEqual([bool(e["error"]) for e in entries], [True, False, True, False])
+        self.assertEqual([e["rows"][0]["pct"] for e in entries if not e["error"]], [20, 40])
+        self.assertEqual(len(lines), 4)
 
 
 class TestSpec12FindPort(unittest.TestCase):

@@ -45,7 +45,7 @@ import tty
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 BOARD_ID = "sd2-c3"
 ESPRESSIF_VID = 0x303A
 ESPRESSIF_USB_JTAG_PID = 0x1001
@@ -64,11 +64,13 @@ LOG_MAX_BYTES = 512 * 1024  # 512 KB per file (SPEC-2 / A5)
 LOG_BACKUP_COUNT = 2
 
 UI_STYLES = ("classic", "dashboard", "dials", "big", "clock", "mix")
+ROTATE_MODES = ("smart", "fixed")
 PAGE_STYLES = ("classic", "dials", "big")  # layouts that show a single provider (SPEC-8.4)
 DEFAULT_CONFIG = {
     "providers": ["claude"],
     "poll_seconds": 180,     # how often CodexBar is asked (it rate-limits; keep >= 120)
     "rotate_seconds": 10,    # page change between providers on the cube, 0 = off
+    "rotate_mode": "smart",  # smart = busy services stay longer (SPEC-17, firmware 2.4.0+) / fixed
     "stale_grace_polls": 3,  # consecutive failures before showing error screen (SPEC-2 / A2)
     "sleep_with_mac": True,  # turn cube screen off when Mac locks / display sleeps (SPEC-6 / E1)
     "port": "auto",          # or e.g. "/dev/cu.usbmodem1101"
@@ -264,6 +266,8 @@ def load_config():
     for key in ("display", "page_styles"):
         if not isinstance(cfg.get(key), dict):
             cfg[key] = {}
+    if cfg.get("rotate_mode") not in ROTATE_MODES:
+        cfg["rotate_mode"] = DEFAULT_CONFIG["rotate_mode"]
     return cfg
 
 
@@ -530,15 +534,20 @@ def fetch_provider(codexbar, pid):
 
 
 def fetch_all(codexbar, providers, cache=None):
-    result = []
-    for pid in providers:
+    """Reads every provider at the same time (SPEC-18). Results and log lines keep the given order."""
+    def timed(pid):
         t0 = time.time()
-        e = fetch_provider(codexbar, pid)
+        return fetch_provider(codexbar, pid), time.time() - t0
+
+    with ThreadPoolExecutor(max_workers=max(1, len(providers)), thread_name_prefix="provider") as pool:
+        readings = list(pool.map(timed, providers))
+    result = []
+    for pid, (e, seconds) in zip(providers, readings):
         if e["error"]:
             log(f"  {pid:<11} 錯誤：{e['error']}（{e.get('hint') or ''}）")
         else:
             summary = ", ".join("{} {:.0f}%".format(r["label"], r["pct"]) for r in e["rows"])
-            log(f"  {pid:<11} {summary}  ({time.time() - t0:.1f}s)")
+            log(f"  {pid:<11} {summary}  ({seconds:.1f}s)")
         if cache is not None:
             e = cache.apply(pid, e)
         result.append(e)
@@ -676,22 +685,23 @@ def build_ping():
     }
 
 
-def frame_signature(providers, rotate_seconds):
+def frame_signature(providers, rotate_seconds, smart=False):
     """Canonical signature of payload content (excluding wall-clock `now`) for E4 diff check."""
     return json.dumps(
-        {"rotate": int(rotate_seconds), "providers": providers[:6]},
+        {"rotate": int(rotate_seconds), "smart": bool(smart), "providers": providers[:6]},
         separators=(",", ":"),
         sort_keys=True,
         ensure_ascii=True,
     )
 
 
-def build_frame(providers, rotate_seconds):
+def build_frame(providers, rotate_seconds, smart=False):
     frame = {
         "type": "usage",
         "now": int(time.time()),
         "tz": local_tz_minutes(),
         "rotate": int(rotate_seconds),
+        "smart": bool(smart),
         "providers": providers[:6],
     }
     text = json.dumps(frame, separators=(",", ":"), ensure_ascii=True)
@@ -1362,7 +1372,7 @@ def cmd_once(cfg, demo):
                 return 1
             providers = fetch_all(cb, cfg["providers"])
         providers = with_page_styles(providers, cfg["page_styles"])
-        cube.send(build_frame(providers, cfg["rotate_seconds"]))
+        cube.send(build_frame(providers, cfg["rotate_seconds"], cfg["rotate_mode"] == "smart"))
         ack = cube.wait_for("ack", 3.0)
         print("已送出，方塊回覆：%s" % (json.dumps(ack) if ack else "（沒有回覆）"))
         return 0 if ack else 1
@@ -1547,7 +1557,7 @@ def cmd_screenshot(cfg, path, all_pages, demo, scale):
                     write_png(out, w, h, data, swap_rb, scale)
                     saved.append(out)
             # Put the full rotation back (the background program does this too).
-            cube.send(build_frame(providers, cfg["rotate_seconds"]))
+            cube.send(build_frame(providers, cfg["rotate_seconds"], cfg["rotate_mode"] == "smart"))
             cube.wait_for("ack", 3.0)
     except (RuntimeError, OSError) as e:
         print(f"截圖失敗：{e}")
@@ -1717,12 +1727,13 @@ def cmd_run(cfg, demo):
 
                     if providers:
                         pages = with_page_styles(providers, cfg["page_styles"])
-                        sig = frame_signature(pages, cfg["rotate_seconds"])
+                        smart = cfg["rotate_mode"] == "smart"
+                        sig = frame_signature(pages, cfg["rotate_seconds"], smart)
                         need_full = (not mac_sleeping) and (
                             (sig != last_sent_sig) or (now - last_full_send >= FULL_SYNC_SECONDS)
                         )
                         if need_full:
-                            cube.send(build_frame(pages, cfg["rotate_seconds"]))
+                            cube.send(build_frame(pages, cfg["rotate_seconds"], smart))
                             last_sent_sig = sig
                             last_full_send = now
                             last_send = now
@@ -1885,6 +1896,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="只送一次就結束")
     ap.add_argument("--providers", help="逗號分隔：" + ",".join(PROVIDERS))
     ap.add_argument("--rotate-seconds", type=int, help="多個服務時每頁停留秒數，0 = 不換頁")
+    ap.add_argument("--rotate-mode", choices=ROTATE_MODES,
+                    help="smart = 用量高的頁面停久一點、低的快速帶過（預設，韌體 2.4.0 起）；fixed = 每頁一樣久")
     ap.add_argument("--poll-seconds", type=int, help="多久向 CodexBar 讀一次（秒，最少 60）")
     ap.add_argument("--sleep-with-mac", type=on_off, metavar="on|off",
                     help="Mac 鎖定或關閉螢幕時同步關閉方塊螢幕（搭配 --save）")
@@ -1981,6 +1994,13 @@ def main():
         save_config(cfg)
         print("重置提醒：{}（背景程式會在幾秒內套用，方塊韌體需要 2.2.0 以上）".format(
             "開啟" if args.reset_alert else "關閉"))
+        settings_only = True
+
+    if args.rotate_mode is not None:
+        cfg["rotate_mode"] = args.rotate_mode
+        save_config(cfg)
+        print("輪播方式：{}（背景程式會在幾秒內套用，方塊韌體需要 2.4.0 以上）".format(
+            "依用量調整停留時間" if args.rotate_mode == "smart" else "每頁停留一樣久"))
         settings_only = True
 
     changes = {}

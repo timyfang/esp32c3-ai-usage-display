@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FW_VERSION "2.3.0"
+#define FW_VERSION "2.4.0"
 #define BOARD_ID   "sd2-c3"
 
 static const uint8_t MAX_PROVIDERS = 6;
@@ -97,6 +97,7 @@ struct AppState {
 
   uint32_t lastFrameMillis = 0;
   uint16_t rotateSec = 10;   // 0 = no automatic page change
+  bool rotateSmart = false;  // SPEC-17: page time follows usage; false = the same time for every page
   uint8_t active = 0;
   uint32_t lastRotateMillis = 0;
 
@@ -185,6 +186,26 @@ inline uint8_t activeViewAlertLevel(const AppState& st, const DisplayConfig& cfg
   uint8_t idx = (cfg.style == STYLE_MIX && st.active > 0) ? (uint8_t)(st.active - 1) : st.active;
   if (idx >= st.providerCount) idx = 0;
   return providerAlertLevel(st.providers[idx], cfg, now);
+}
+
+// SPEC-17: how long the current page stays before the next one. Busy services stay
+// longer and quiet ones pass quickly; the overview and error pages use the base time.
+inline uint32_t pageDwellMs(const AppState& st, const DisplayConfig& cfg, uint32_t now) {
+  const uint32_t base = (uint32_t)st.rotateSec * 1000UL;
+  if (!st.rotateSmart || st.providerCount == 0) return base;
+  if (cfg.style == STYLE_MIX && st.active == 0) return base;
+  uint8_t idx = cfg.style == STYLE_MIX ? (uint8_t)(st.active - 1) : st.active;
+  if (idx >= st.providerCount) idx = 0;
+  const ProviderView& v = st.providers[idx];
+  if (v.error[0]) return base;
+  const uint8_t level = providerAlertLevel(v, cfg, now);
+  if (level >= 2) return base * 2;
+  if (level == 1) return base + base / 2;
+  for (uint8_t i = 0; i < v.rowCount; i++) {
+    if (v.rows[i].pct >= 50.0f) return base;
+  }
+  const uint32_t shortest = base < 3000UL ? base : 3000UL;
+  return base / 2 > shortest ? base / 2 : shortest;
 }
 
 // Current UTC epoch derived from the last host sync, or 0 if never synced.

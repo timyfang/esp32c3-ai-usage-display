@@ -1,6 +1,8 @@
 // Test the real firmware loop and JSON protocol with a simulated clock and peripherals.
 #include "main.cpp"
 #include <cstdlib>
+#include <initializer_list>
+#include <string>
 
 #define CHECK(condition) do { \
   if (!(condition)) { \
@@ -175,6 +177,83 @@ int main(int argc, char** argv) {
     CHECK(!st.alert.active);
     tick(20000, R"({"type":"alert","kind":"reset","ttl":15})");
     CHECK(st.alert.kind == 4 && !strcmp(st.alert.title, "額度已重置"));
+  } else if (!strcmp(name, "rotate-smart")) {
+    // SPEC-17: overview, then 95%, 85%, 50%, 49%, an error page. Times come from the real loop.
+    cfg.style = STYLE_MIX;
+    auto send = [](uint32_t at, uint32_t now, const char* options) {
+      const std::string msg = R"({"type":"usage","now":)" + std::to_string(now) + "," + options +
+        R"(,"providers":[{"name":"A","rows":[{"pct":3},{"pct":95}]},{"name":"B","rows":[{"pct":85}]},
+        {"name":"C","rows":[{"pct":50}]},{"name":"D","rows":[{"pct":49.9}]},{"name":"E","error":"x"}]})";
+      tick(at, msg.c_str());
+      CHECK(st.providerCount == 5);
+    };
+    st.lastRotateMillis = 1000;
+    send(0, 1728000000, R"("rotate":10,"smart":true)");
+    CHECK(st.active == 0);
+    const uint32_t expected[] = {10000, 20000, 15000, 10000, 5000, 10000};
+    uint32_t t = 0, since = 0;
+    for (uint8_t page = 0; page < 6; page++) {
+      while (st.active == page) tick(t += 100);
+      if (t - since != expected[page]) printf("page %u stayed %u ms ", page, t - since);
+      CHECK(t - since == expected[page]);
+      since = t;
+    }
+    CHECK(st.active == 0);
+    // Without the flag (older Mac program) or with it off, every page stays 10 s.
+    for (const char* options : {R"("rotate":10)", R"("rotate":10,"smart":false)"}) {
+      send(t, 1728000000 + t / 1000, options);
+      for (uint8_t page = 0; page < 6; page++) {
+        while (st.active == page) tick(t += 100);
+        CHECK(t - since == 10000);
+        since = t;
+      }
+    }
+    // rotate 0 never changes pages, smart or not.
+    send(t, 1728000000 + t / 1000, R"("rotate":0,"smart":true)");
+    tick(t + 100000);
+    CHECK(st.active == 0);
+  } else if (!strcmp(name, "rotate-levels")) {
+    // SPEC-17: thresholds, the near-reset downgrade, stale data and the 3 s floor.
+    const uint32_t now = stateNowEpoch(st, millis());
+    cfg.style = STYLE_CLASSIC;
+    st.rotateSmart = true;
+    st.rotateSec = 10;
+    ProviderView& v = st.providers[0];
+    v.rowCount = 1;
+    auto dwell = [&](float pct, uint32_t reset = 0) {
+      v.rows[0].pct = pct;
+      v.rows[0].resetEpoch = reset;
+      return pageDwellMs(st, cfg, now);
+    };
+    CHECK(dwell(0) == 5000 && dwell(49.9f) == 5000 && dwell(50) == 10000);
+    CHECK(dwell(79.9f) == 10000 && dwell(80) == 15000 && dwell(89.9f) == 15000);
+    CHECK(dwell(90) == 20000 && dwell(100) == 20000);
+    CHECK(dwell(95, now + 600) == 15000);   // resets in 10 minutes: one level down
+    CHECK(dwell(85, now + 600) == 10000);
+    CHECK(dwell(95, now + 3600) == 20000);
+    v.stale = true;
+    CHECK(dwell(95) == 10000 && dwell(20) == 5000);
+    v.stale = false;
+    v.rowCount = 0;
+    CHECK(dwell(0) == 5000);
+    v.rowCount = 1;
+    st.rotateSec = 4;
+    CHECK(dwell(10) == 3000 && dwell(60) == 4000 && dwell(95) == 8000);
+    st.rotateSec = 2;
+    CHECK(dwell(10) == 2000);
+    st.rotateSec = 10;
+    cfg.warnPct = cfg.critPct = 0;          // alerts off: high usage still gets the base time
+    CHECK(dwell(95) == 10000);
+  } else if (!strcmp(name, "rotate-jump")) {
+    // SPEC-17: a fresh threshold crossing still jumps, and stays at least 20 s even on a 15 s page.
+    tick(1000, R"({"type":"usage","rotate":10,"smart":true,"providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":75}]}]})");
+    CHECK(st.active == 0);
+    tick(2000, R"({"type":"usage","rotate":10,"smart":true,"providers":[{"name":"Claude"},{"name":"GPT","rows":[{"pct":85}]}]})");
+    CHECK(st.active == 1);
+    tick(21999);
+    CHECK(st.active == 1);
+    tick(22000);
+    CHECK(st.active == 0);
   } else if (!strcmp(name, "long-uptime")) {
     tick(25u * 86400000u, R"({"type":"usage","providers":[{"name":"Claude"},{"name":"GPT"}]})");
     CHECK(st.active == 1);

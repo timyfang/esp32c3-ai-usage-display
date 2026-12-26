@@ -118,6 +118,7 @@ static void parseUsage(JsonDocument& doc, AppState& st, const DisplayConfig& cfg
   }
   st.tzOffsetMin = doc["tz"] | st.tzOffsetMin;
   st.rotateSec = doc["rotate"] | st.rotateSec;
+  st.rotateSmart = doc["smart"] | false;  // absent = older Mac program: fixed time
 
   if (!st.hasData) st.lastRotateMillis = nowMs;
   st.hasData = true;

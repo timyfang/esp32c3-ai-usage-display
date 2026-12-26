@@ -31,6 +31,7 @@ static void check(const char* name, UiStyle style, const std::string& providers,
   std::memset(display.bar, 0, sizeof(display.bar));
   display.cards = 0;
   display.text.clear();
+  display.dials.clear();
   display.clipped = display.overlap = display.missing = 0;
   uiDraw(display, state, cfg, 1000 + 1000 * pingSec);
   ++frames;
@@ -49,16 +50,52 @@ static void check(const char* name, UiStyle style, const std::string& providers,
   }
 }
 
+// Where the dials of the last checked frame are centred.
+static void expectDials(const char* name, const char* centres) {
+  if (display.dials == centres) return;
+  ++failures;
+  std::cerr << name << ": dials at " << display.dials << " instead of " << centres << '\n';
+}
+
 int main() {
   const std::string pair = R"({"name":"Claude","rows":[
     {"label":"5 小時額度","pct":22,"reset":1800003600,"pr":false,"pd":-9},
     {"label":"每週額度","pct":46,"reset":1800432000,"pr":true,"pe":190800}]})";
   check("classic/2", STYLE_CLASSIC, pair, {"5天", "約2天5時用完", "餘裕9%"});
-  check("dials", STYLE_DIALS, pair, {"22", "46", "5h"});
-  check("dials/4", STYLE_DIALS, R"({"name":"Antigravity","rows":[
-    {"label":"Gemini 5 小時","pct":11},{"label":"Gemini 每週","pct":20},
-    {"label":"Claude/GPT 5 小時","pct":9},{"label":"Claude/GPT 每週","pct":5}]})",
-    {"G5h","G週","3P5h","3P週"});
+  check("dials", STYLE_DIALS, pair, {"22", "46", "5小時", "!5h"});
+  // SPEC-16: one big dial per family; number, name and reset time come from its most used quota.
+  check("dials/families", STYLE_DIALS, R"({"name":"Antigravity","updated":1800000000,"rows":[
+    {"label":"Gemini 5 小時","pct":11,"reset":1800003600,"win":300},
+    {"label":"Gemini 每週","pct":23,"reset":1800194400,"win":10080},
+    {"label":"Claude/GPT 5 小時","pct":88,"reset":1800082799,"win":300},
+    {"label":"Claude/GPT 每週","pct":5,"reset":1800601140,"win":10080}]})",
+    {"|Gemini|23|%|每週|2天後重置|5小時11%|Claude/GPT|88|%|5小時|22時後重置|每週5%|",
+     "剛剛更新", "!5h", "!G週", "!3P"});
+  expectDials("dials/families", "62|178|");
+  check("dials/used up, resetting", STYLE_DIALS, R"({"name":"Antigravity","rows":[
+    {"label":"Gemini 5 小時","pct":100,"reset":1799999990,"win":300},
+    {"label":"Gemini 每週","pct":100,"reset":1800086399,"win":10080},
+    {"label":"Claude/GPT 5 小時","pct":100,"win":300},
+    {"label":"Claude/GPT 每週","pct":99.6,"reset":1800194400,"win":10080}]})",
+    {"|Gemini|100|%|每週|23時後重置|5小時100%|Claude/GPT|100|%|5小時|每週99%|"});
+  check("dials/reset passed", STYLE_DIALS, R"({"name":"Antigravity","rows":[
+    {"label":"Gemini 5 小時","pct":95,"reset":1799999990,"win":300},
+    {"label":"Claude/GPT 每週","pct":0,"reset":1802505600,"win":10080}]})",
+    {"|Gemini|95|%|5小時|即將重置|Claude/GPT|0|%|每週|29天後重置|"});
+  check("dials/idle and stale", STYLE_DIALS, R"({"name":"Antigravity","stale":true,"updated":1799999880,
+    "rows":[{"label":"Gemini 5 小時","pct":0,"win":300},{"label":"Gemini 每週","pct":0,"win":10080},
+    {"label":"Claude/GPT 每週","pct":0,"win":10080},{"label":"Claude/GPT 5 小時","pct":0,"win":300}]})",
+    {"|Gemini|0|%|每週|5小時0%|Claude/GPT|0|%|每週|5小時0%|", "暫離"});
+  check("dials/one family", STYLE_DIALS, R"({"name":"Antigravity","rows":[
+    {"label":"Claude/GPT 5 小時","pct":40,"reset":1800003600,"win":300},
+    {"label":"Claude/GPT 每週","pct":70,"reset":1800194400,"win":10080}]})",
+    {"|Claude/GPT|70|%|每週|2天後重置|5小時40%|", "!Gemini"});
+  expectDials("dials/one family", "120|");
+  check("dials/other quotas", STYLE_DIALS, R"({"name":"Claude","rows":[
+    {"label":"5 小時額度","pct":100,"reset":1800017940,"win":300},
+    {"label":"每週額度","pct":46,"reset":1800601140,"win":10080},
+    {"label":"模型每週額度","pct":91,"reset":1800601140,"win":10080}]})",
+    {"100%|5小時|4時59分", "46%|每週|6天22時", "91%|模型|6天22時"});
   // SPEC-8.4: one page can differ from the global style; widest label + countdown fits.
   const std::string four = R"({"name":"Antigravity","style":"dials","rows":[
     {"label":"Gemini 5 小時","pct":100,"reset":1800017940,"win":300},
@@ -66,9 +103,9 @@ int main() {
     {"label":"Claude/GPT 5 小時","pct":100,"reset":1800017940,"win":300},
     {"label":"Claude/GPT 每週","pct":5,"reset":1800601140,"win":10080}]})";
   check("page style/dials", STYLE_CLASSIC, four,
-    {"G5h|4時59分", "G週|6天22時", "3P5h|4時59分", "3P週|6天22時"});
+    {"|Gemini|100|%|5小時|4時後重置|每週23%|Claude/GPT|100|%|5小時|4時後重置|每週5%|"});
   check("page style/others keep list", STYLE_CLASSIC, pair + "," + four, {"每週額度"});
-  check("page style/mix", STYLE_MIX, pair + "," + four, {"3P5h|4時59分"}, 2);
+  check("page style/mix", STYLE_MIX, pair + "," + four, {"Claude/GPT|100|%|5小時|"}, 2);
   check("page style/ignored overview name", STYLE_CLASSIC,
     R"({"name":"Claude","style":"clock","rows":[{"label":"每週額度","pct":46},
     {"label":"5 小時額度","pct":22}]})", {"每週額度"});

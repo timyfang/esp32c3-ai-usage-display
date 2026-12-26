@@ -11,7 +11,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Each case starts with a fresh copy of the firmware's static state.
 status=0
-for test in idle bus-reset heartbeat night lock threshold long-uptime grace grace-jump reset-alert; do
+for test in idle bus-reset heartbeat night lock threshold long-uptime grace grace-jump reset-alert \
+            rotate-smart rotate-levels rotate-jump; do
   "$tmp/power" "$test" || status=1
 done
 "${CXX:-c++}" -std=c++17 -Wall -Wextra \

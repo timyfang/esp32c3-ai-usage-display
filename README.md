@@ -6,15 +6,15 @@
 
 | 詳細用量 · `classic` | 四格總覽 · `dashboard` | 圓錶 · `dials` |
 | :---: | :---: | :---: |
-| ![Claude 三列用量、重置倒數和用完預估](docs/images/v2/classic.png) | ![四格各有服務名稱、百分比、一條進度條和重置時間](docs/images/v2/dashboard.png) | ![Antigravity 的四個圓錶與時間刻度](docs/images/v2/dials.png) |
-| 逐列查看餘裕與用完預估 | 最多四個服務，各顯示用得最多的額度和重置時間 | 用白點對照已過的時間 |
+| ![Claude 三列用量、重置倒數和用完預估](docs/images/v2/classic.png) | ![四格各有服務名稱、百分比、一條進度條和重置時間](docs/images/v2/dashboard.png) | ![Antigravity 的 Gemini 和 Claude/GPT 各一個大圓錶](docs/images/v2/dials.png) |
+| 逐列查看餘裕與用完預估 | 最多四個服務，各顯示用得最多的額度和重置時間 | 圓錶顯示用得最多的額度 |
 
 | 遠距大字 · `big` | 桌面時鐘 · `clock` | 混合輪播 · `mix` |
 | :---: | :---: | :---: |
 | ![Claude 用量最高的額度達 91%，顯示紅框警示](docs/images/v2/big.png) | ![時間、日期和四個服務的用量條](docs/images/v2/clock.png) | ![混合輪播切到 Antigravity 詳情，列出四條額度](docs/images/v2/mix.png) |
 | 放大目前服務用量最高的額度 | 看時間也能掌握用量 | 依序顯示總覽與各服務詳情 |
 
-以上是從 SD2 的 240 × 240 畫面緩衝區擷取的 PNG，用量採用示範資料。四格總覽是 v2.3.0 的新版面。
+以上是從 SD2 的 240 × 240 畫面緩衝區擷取的 PNG，用量採用示範資料。四格總覽是 v2.3.0 的新版面，圓錶是 v2.4.0 的新版面。
 
 安裝 v2.0.0 後，在專案資料夾執行下列指令就能切換到四格總覽。將 `dashboard` 換成上表任一代號即可切換介面，無須重新燒錄。預設為 `classic`，每 10 秒換頁。
 
@@ -28,7 +28,7 @@ python3 mac/ai_usage_bridge.py --style dashboard
 python3 mac/ai_usage_bridge.py --page-style antigravity=dials
 ```
 
-四圓錶空間較小，額度名稱用縮寫：`G` 是 Gemini，`3P` 是 Claude/GPT，`5h` 是 5 小時。名稱右邊是距離重置的時間。
+Antigravity 的圓錶頁分成 Gemini 和 Claude/GPT，各用一個大圓錶顯示用得最多的那條額度，下面是重置時間和另一條額度的百分比（韌體 2.4.0 起）。
 
 <details>
 <summary>查看第一代畫面（v1.3.0）</summary>
@@ -45,6 +45,7 @@ python3 mac/ai_usage_bridge.py --page-style antigravity=dials
 ## 特色
 
 - **繁體中文介面**：Noto Sans TC 反鋸齒粗體字，純黑背景配高亮度文字，小螢幕上也看得清楚。
+- **智慧輪播**（韌體 2.4.0 起）。用量高的頁面停久一點，用量低的快速帶過。基準是每頁 10 秒：紅框 20 秒、橘框 15 秒、不到 50% 的 5 秒，其他和總覽都是 10 秒。
 - **自動排版**。詳細頁會依額度數量切換圓環或列表，最多顯示四條額度。
 - **用量警示**。預設達 80% 顯示橘框，達 90% 顯示紅框並讓背光忽明忽暗。剛跨過門檻時，輪播會跳到對應服務並延長停留時間。
   - 離重置只剩 15 分鐘時，該額度的警示降一級：紅框變穩定的橘框，橘框不再顯示，也不會跳頁（韌體 2.2.0 起）。
@@ -228,7 +229,8 @@ bash mac/install.sh claude codex                                  # 服務代號
 ```bash
 python3 mac/ai_usage_bridge.py --check                              # 檢查 CodexBar 與方塊
 python3 mac/ai_usage_bridge.py --providers claude,codex,copilot --save   # 改顯示的服務
-python3 mac/ai_usage_bridge.py --rotate-seconds 15 --save           # 每頁停留秒數（0 = 不換頁）
+python3 mac/ai_usage_bridge.py --rotate-seconds 15 --save           # 每頁停留的基準秒數（0 = 不換頁）
+python3 mac/ai_usage_bridge.py --rotate-mode fixed                  # 每頁停留一樣久（smart 依用量調整，預設）
 python3 mac/ai_usage_bridge.py --poll-seconds 300 --save            # 多久讀一次用量（最少 60 秒）
 python3 mac/ai_usage_bridge.py --style mix                          # 輪播總覽與各服務詳情
 python3 mac/ai_usage_bridge.py --style classic                      # 回到預設詳細頁
